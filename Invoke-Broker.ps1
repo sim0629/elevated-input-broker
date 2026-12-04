@@ -13,6 +13,7 @@ param(
   [ValidateSet('vertical','horizontal')][string]$Axis,
   [ValidateSet('left','right','middle')][string]$Button,
   [ValidateRange(1,2)][int]$Count,
+  [ValidateRange(50,1500)][int]$IntervalMs,
   [string]$Text,
   [string]$Key,
   [string[]]$Keys
@@ -20,11 +21,12 @@ param(
 $ErrorActionPreference='Stop'
 Import-Module (Join-Path $PSScriptRoot 'BrokerClient.psm1')
 $request=@{command=$Command}
-foreach($name in @('Hwnd','Observation','X','Y','ToX','ToY','Steps','Axis','Button','Count','Text','Key','Keys')){
+foreach($name in @('Hwnd','Observation','X','Y','ToX','ToY','Steps','Axis','Button','Count','IntervalMs','Text','Key','Keys')){
   if($PSBoundParameters.ContainsKey($name)){
     $wireName=switch($name){
       'ToX' {'toX'}
       'ToY' {'toY'}
+      'IntervalMs' {'intervalMs'}
       default {$name.ToLowerInvariant()}
     }
     $request[$wireName]=$PSBoundParameters[$name]

@@ -17,8 +17,8 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32.SafeHandles;
 
-[assembly: System.Reflection.AssemblyVersion("1.4.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.4.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.4.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.4.1.0")]
 
 namespace ElevatedInputBroker {
   internal sealed class BrokerError : Exception {
@@ -102,6 +102,12 @@ namespace ElevatedInputBroker {
       ushort[] keys=KeyChord(chord);
       return keys.Select(key=>Native.Keyboard(key,0,Extended(key)?1u:0u))
         .Concat(keys.Reverse().Select(key=>Native.Keyboard(key,0,(Extended(key)?1u:0u)|2u))).ToArray();
+    }
+    public static int KeySequenceInterval(Dictionary<string,object> request,int chordCount) {
+      int interval=request.ContainsKey("intervalMs")?Integer(request,"intervalMs"):80;
+      if(interval<50 || interval>1500 || interval*(chordCount-1)>4500)
+        throw new BrokerError("INVALID_KEY_INTERVAL","Use 50-1500 ms between chords and no more than 4500 ms of total delay.");
+      return interval;
     }
     public static Native.Input[][] KeySequence(Dictionary<string,object> request) {
       object value;
@@ -476,24 +482,37 @@ namespace ElevatedInputBroker {
         RequireForeground(target);Native.Send(inputs);
       } else if(command=="key_sequence") {
         Native.Input[][] sequence=Protocol.KeySequence(request);
+        int interval=Protocol.KeySequenceInterval(request,sequence.Length);
         IntPtr focus=RequireFocusedControl(target);
         if(focus.ToInt64().ToString("x")!=previous.FocusedWindow)
           throw new BrokerError("FOCUS_CHANGED","Observe the intended control again.");
         int submitted=0;
+        var actualIntervals=new long[sequence.Length-1];
+        var clock=Stopwatch.StartNew();
+        long previousSubmission=0;
         foreach(var chord in sequence) {
           try {
+            if(submitted>0) {
+              long remaining;
+              while((remaining=previousSubmission+interval-clock.ElapsedMilliseconds)>0) {
+                if(remaining>12)Thread.Sleep((int)remaining-10);
+                else Thread.SpinWait(24);
+              }
+            }
             RequireForeground(target);
             if(RequireFocusedControl(target)!=focus)throw new BrokerError("FOCUS_CHANGED","The focused control changed.");
             Native.RequireReleasedInputs();
+            long submittedAt=clock.ElapsedMilliseconds;
             Native.Send(chord);
+            if(submitted>0)actualIntervals[submitted-1]=submittedAt-previousSubmission;
+            previousSubmission=submittedAt;
             submitted++;
-            if(submitted<sequence.Length)Thread.Sleep(80);
           } catch(BrokerError error) {
             throw new BrokerError(error.Code,"Key sequence stopped after "+submitted+" completed chords: "+error.Message);
           }
         }
         Log("Key sequence submitted to PID "+target.Pid+"; verify the result.");
-        return new {submitted=true,submittedChords=submitted,target=target.Describe(),verificationRequired=true};
+        return new {submitted=true,submittedChords=submitted,intervalsMs=actualIntervals,target=target.Describe(),verificationRequired=true};
       } else {
         IntPtr focus=RequireFocusedControl(target);
         if(focus.ToInt64().ToString("x")!=previous.FocusedWindow)

@@ -40,7 +40,9 @@ Take a fresh observation before each input command. After input, inspect the app
 | `scroll` | `-X`, `-Y`, `-Steps` from -12 to 12 excluding zero, optional `-Axis vertical\|horizontal` |
 | `type_text` | `-Text`, up to 512 characters |
 | `key` | `-Key`, such as `Ctrl+A`, `Enter`, or `F2` |
-| `key_sequence` | `-Keys`, such as `@('Ctrl+A','Backspace')`, up to 12 chords while focus stays on one control |
+| `key_sequence` | `-Keys`, such as `@('Ctrl+A','Backspace')`, up to 12 chords while focus stays on one control, plus optional `-IntervalMs` |
+
+Pass `-IntervalMs 100` to send the chords about 100 ms apart. The default is 80 ms. The interval can be 50–1,500 ms, with at most 4,500 ms of total delay per sequence. Each sequence uses one observation and reports the measured gaps in `intervalsMs`.
 
 Positive scroll steps move up or right. Use `focus` with `-Hwnd` to request foreground activation. If Windows denies it, select the window directly.
 

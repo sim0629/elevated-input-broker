@@ -24,6 +24,12 @@ internal static class ProtocolTests {
     Check(sequence.Length==2 && sequence[0][0].data.keyboard.vk==0x71 &&
       sequence[1][1].data.keyboard.flags==2,"A sequence validates each chord before it is sent");
     Reject(()=>Protocol.KeySequence(new Dictionary<string,object>{{"keys",new object[]{"F2",null}}}),"INVALID_KEY_SEQUENCE");
+    Check(Protocol.KeySequenceInterval(new Dictionary<string,object>(),12)==80,"The default interval is 80 ms");
+    Check(Protocol.KeySequenceInterval(new Dictionary<string,object>{{"intervalMs",100}},4)==100,"A 100 ms interval is accepted");
+    Check(Protocol.KeySequenceInterval(new Dictionary<string,object>{{"intervalMs",1500}},4)==1500,"4500 ms of total delay is accepted");
+    Reject(()=>Protocol.KeySequenceInterval(new Dictionary<string,object>{{"intervalMs",49}},2),"INVALID_KEY_INTERVAL");
+    Reject(()=>Protocol.KeySequenceInterval(new Dictionary<string,object>{{"intervalMs",1501}},2),"INVALID_KEY_INTERVAL");
+    Reject(()=>Protocol.KeySequenceInterval(new Dictionary<string,object>{{"intervalMs",1500}},5),"INVALID_KEY_INTERVAL");
     Check(Protocol.ScrollDelta(-3)==-360,"Signed scroll steps preserve direction");
     Reject(()=>Protocol.ScrollDelta(13),"INVALID_SCROLL");
     Reject(()=>Protocol.KeyChord("Win+R"),"INVALID_KEY");
