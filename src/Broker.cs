@@ -1,0 +1,654 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.IO;
+using System.IO.Pipes;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+using Microsoft.Win32.SafeHandles;
+
+[assembly: System.Reflection.AssemblyVersion("1.4.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.4.0.0")]
+
+namespace ElevatedInputBroker {
+  internal sealed class BrokerError : Exception {
+    public readonly string Code;
+    public BrokerError(string code, string message) : base(message) { Code=code; }
+  }
+
+  internal static class Protocol {
+    public const int MaximumFrame=65536;
+    public static string AppVersion { get { return typeof(Protocol).Assembly.GetName().Version.ToString(3); } }
+    public static JavaScriptSerializer Json() { return new JavaScriptSerializer { MaxJsonLength=MaximumFrame, RecursionLimit=16 }; }
+    public static string String(Dictionary<string,object> o,string name) {
+      object v;
+      if(!o.TryGetValue(name,out v) || !(v is string)) throw new BrokerError("INVALID_REQUEST", "Expected string: "+name);
+      return (string)v;
+    }
+    public static int Integer(Dictionary<string,object> o,string name) {
+      object v;
+      if(!o.TryGetValue(name,out v) || !(v is int)) throw new BrokerError("INVALID_REQUEST","Expected integer: "+name);
+      return (int)v;
+    }
+    public static bool TokenEquals(string a,string b) {
+      if(a==null || b==null || a.Length!=b.Length) return false;
+      int mismatch=0;
+      for(int i=0;i<a.Length;i++) mismatch|=a[i]^b[i];
+      return mismatch==0;
+    }
+    public static string RandomToken() {
+      byte[] b=new byte[32];
+      using(var rng=RandomNumberGenerator.Create()) rng.GetBytes(b);
+      return BitConverter.ToString(b).Replace("-","").ToLowerInvariant();
+    }
+    public static DateTime? SessionExpiry(int minutes,DateTime now) {
+      if(minutes<0 || minutes>120)throw new BrokerError("INVALID_CONFIG","Session lifetime must be 0 (until Exit) or 1-120 minutes.");
+      return minutes==0 ? (DateTime?)null : now.AddMinutes(minutes);
+    }
+    public static bool SessionExpired(DateTime? expires,DateTime now) { return expires.HasValue && now>=expires.Value; }
+    public static void ValidateText(string text) {
+      if(text.Length<1 || text.Length>512 || text.Any(c=>char.IsControl(c)))
+        throw new BrokerError("INVALID_TEXT","Use 1-512 printable characters; send control keys with the key command.");
+      for(int i=0;i<text.Length;i++) {
+        if(char.IsHighSurrogate(text[i])) {
+          if(++i>=text.Length || !char.IsLowSurrogate(text[i])) throw new BrokerError("INVALID_TEXT","Unpaired Unicode surrogate.");
+        } else if(char.IsLowSurrogate(text[i])) throw new BrokerError("INVALID_TEXT","Unpaired Unicode surrogate.");
+      }
+    }
+    public static ushort[] KeyChord(string chord) {
+      var map=new Dictionary<string,ushort>(StringComparer.OrdinalIgnoreCase) {
+        {"CTRL",0x11},{"CONTROL",0x11},{"ALT",0x12},{"SHIFT",0x10},
+        {"ENTER",0x0d},{"TAB",9},{"ESCAPE",0x1b},{"ESC",0x1b},{"SPACE",0x20},
+        {"BACKSPACE",8},{"DELETE",0x2e},{"HOME",0x24},{"END",0x23},
+        {"LEFT",0x25},{"UP",0x26},{"RIGHT",0x27},{"DOWN",0x28},{"PAGEUP",0x21},{"PAGEDOWN",0x22}
+      };
+      for(int i=1;i<=12;i++) map["F"+i]=(ushort)(0x6f+i);
+      for(int i=13;i<=24;i++) map["F"+i]=(ushort)(0x6f+i);
+      for(int i=0;i<=9;i++) map["NUMPAD"+i]=(ushort)(0x60+i);
+      map["INSERT"]=0x2d;map["APPS"]=0x5d;map["PRINTSCREEN"]=0x2c;
+      map["OEM_COMMA"]=0xbc;map["OEM_PERIOD"]=0xbe;map["OEM_MINUS"]=0xbd;map["OEM_PLUS"]=0xbb;
+      map["OEM_SLASH"]=0xbf;map["OEM_BACKSLASH"]=0xdc;map["OEM_QUOTE"]=0xde;
+      map["OEM_LEFTBRACKET"]=0xdb;map["OEM_RIGHTBRACKET"]=0xdd;map["OEM_SEMICOLON"]=0xba;
+      map["OEM_BACKTICK"]=0xc0;map["NUMPAD_ADD"]=0x6b;map["NUMPAD_SUBTRACT"]=0x6d;
+      map["NUMPAD_MULTIPLY"]=0x6a;map["NUMPAD_DIVIDE"]=0x6f;map["NUMPAD_DECIMAL"]=0x6e;
+      string[] parts=chord.Split('+');
+      if(parts.Length<1 || parts.Length>4) throw new BrokerError("INVALID_KEY","Invalid key chord.");
+      var result=new List<ushort>();
+      for(int i=0;i<parts.Length;i++) {
+        string part=parts[i].Trim(); ushort vk;
+        if(!map.TryGetValue(part,out vk)) {
+          if(part.Length==1 && char.IsLetterOrDigit(part[0]) && part[0]<=127) vk=char.ToUpperInvariant(part[0]);
+          else throw new BrokerError("INVALID_KEY","Unsupported key; Windows/Meta keys are not exposed.");
+        }
+        bool modifier=vk==0x10 || vk==0x11 || vk==0x12;
+        if((i<parts.Length-1 && !modifier) || (i==parts.Length-1 && modifier) || result.Contains(vk))
+          throw new BrokerError("INVALID_KEY","Use distinct modifiers followed by one key.");
+        result.Add(vk);
+      }
+      return result.ToArray();
+    }
+    public static bool Extended(ushort vk) { return (vk>=0x21 && vk<=0x2e) || vk==0x5d || vk==0x6f; }
+    public static Native.Input[] KeyInputs(string chord) {
+      ushort[] keys=KeyChord(chord);
+      return keys.Select(key=>Native.Keyboard(key,0,Extended(key)?1u:0u))
+        .Concat(keys.Reverse().Select(key=>Native.Keyboard(key,0,(Extended(key)?1u:0u)|2u))).ToArray();
+    }
+    public static Native.Input[][] KeySequence(Dictionary<string,object> request) {
+      object value;
+      var keys=request.TryGetValue("keys",out value)?value as System.Collections.IList:null;
+      if(keys==null || keys.Count<1 || keys.Count>12)
+        throw new BrokerError("INVALID_KEY_SEQUENCE","Use a list of one to twelve key chords.");
+      var result=new Native.Input[keys.Count][];
+      for(int i=0;i<keys.Count;i++) {
+        string key=keys[i] as string;
+        if(string.IsNullOrEmpty(key))throw new BrokerError("INVALID_KEY_SEQUENCE","Every key chord must be a nonempty string.");
+        result[i]=KeyInputs(key);
+      }
+      return result;
+    }
+    public static int ScrollDelta(int steps) {
+      if(steps==0 || steps < -12 || steps > 12)
+        throw new BrokerError("INVALID_SCROLL","Choose one to twelve wheel steps in either direction.");
+      return 120*steps;
+    }
+    public static uint[] MouseButtonFlags(string button) {
+      switch(button) {
+        case "left":return new uint[]{2,4};
+        case "right":return new uint[]{8,16};
+        case "middle":return new uint[]{32,64};
+        default:throw new BrokerError("INVALID_BUTTON","Use left, right, or middle.");
+      }
+    }
+  }
+
+  internal static class Native {
+    [StructLayout(LayoutKind.Sequential)] internal struct Rect { public int Left,Top,Right,Bottom; }
+    [StructLayout(LayoutKind.Sequential)] internal struct Point { public int X,Y; public Point(int x,int y){X=x;Y=y;} }
+    [StructLayout(LayoutKind.Sequential)] internal struct MouseInput { public int dx,dy; public uint mouseData,flags,time; public UIntPtr extra; }
+    [StructLayout(LayoutKind.Sequential)] internal struct KeyboardInput { public ushort vk,scan; public uint flags,time; public UIntPtr extra; }
+    [StructLayout(LayoutKind.Explicit)] internal struct InputUnion { [FieldOffset(0)] public MouseInput mouse; [FieldOffset(0)] public KeyboardInput keyboard; }
+    [StructLayout(LayoutKind.Sequential)] internal struct Input { public uint type; public InputUnion data; }
+    [StructLayout(LayoutKind.Sequential)] internal struct SecurityAttributes { public int length; public IntPtr descriptor; [MarshalAs(UnmanagedType.Bool)] public bool inherit; }
+    [StructLayout(LayoutKind.Sequential)] internal struct GuiThreadInfo { public int size; public uint flags; public IntPtr active,focus,capture,menuOwner,moveSize,caret; public Rect caretRect; }
+    internal delegate bool EnumWindowsCallback(IntPtr hwnd,IntPtr data);
+    [DllImport("user32.dll")] internal static extern bool EnumWindows(EnumWindowsCallback callback,IntPtr data);
+    [DllImport("user32.dll")] internal static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] internal static extern bool IsWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] internal static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("user32.dll")] internal static extern uint GetWindowThreadProcessId(IntPtr hwnd,out uint pid);
+    [DllImport("user32.dll")] internal static extern IntPtr GetAncestor(IntPtr hwnd,uint flags);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] internal static extern int GetWindowText(IntPtr hwnd,StringBuilder text,int length);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] internal static extern int GetClassName(IntPtr hwnd,StringBuilder text,int length);
+    [DllImport("user32.dll",EntryPoint="GetWindowLongW")] internal static extern int GetWindowLong(IntPtr hwnd,int index);
+    [DllImport("user32.dll")] internal static extern bool GetClientRect(IntPtr hwnd,out Rect rect);
+    [DllImport("user32.dll")] internal static extern bool ClientToScreen(IntPtr hwnd,ref Point point);
+    [DllImport("user32.dll")] internal static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] internal static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] internal static extern bool ShowWindow(IntPtr hwnd,int command);
+    [DllImport("user32.dll")] internal static extern IntPtr WindowFromPoint(Point point);
+    [DllImport("user32.dll")] internal static extern bool GetGUIThreadInfo(uint thread,out GuiThreadInfo info);
+    [DllImport("user32.dll")] internal static extern short GetAsyncKeyState(int key);
+    [DllImport("user32.dll",SetLastError=true)] internal static extern uint SendInput(uint count,Input[] inputs,int size);
+    [DllImport("user32.dll",SetLastError=true)] internal static extern bool RegisterHotKey(IntPtr hwnd,int id,uint modifiers,uint key);
+    [DllImport("user32.dll")] internal static extern bool UnregisterHotKey(IntPtr hwnd,int id);
+    [DllImport("user32.dll")] internal static extern IntPtr OpenInputDesktop(uint flags,bool inherit,uint access);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode,SetLastError=true)] internal static extern bool GetUserObjectInformation(IntPtr handle,int index,StringBuilder result,int length,out int required);
+    [DllImport("user32.dll")] internal static extern bool CloseDesktop(IntPtr handle);
+    [DllImport("kernel32.dll",SetLastError=true)] internal static extern IntPtr OpenProcess(uint access,bool inherit,int pid);
+    [DllImport("kernel32.dll",SetLastError=true)] internal static extern bool ProcessIdToSessionId(uint pid,out uint sessionId);
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] internal static extern bool QueryFullProcessImageName(IntPtr process,uint flags,StringBuilder path,ref uint length);
+    [DllImport("kernel32.dll",SetLastError=true)] internal static extern bool GetProcessTimes(IntPtr process,out long created,out long exited,out long kernel,out long user);
+    [DllImport("kernel32.dll")] internal static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll",SetLastError=true)] internal static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe,out uint pid);
+    [DllImport("kernel32.dll",SetLastError=true)] internal static extern bool GetNamedPipeClientSessionId(SafePipeHandle pipe,out uint session);
+    [DllImport("advapi32.dll",CharSet=CharSet.Unicode,SetLastError=true)] internal static extern bool ConvertStringSecurityDescriptorToSecurityDescriptor(string sddl,uint revision,out IntPtr descriptor,out uint size);
+    [DllImport("kernel32.dll")] internal static extern IntPtr LocalFree(IntPtr memory);
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] internal static extern SafePipeHandle CreateNamedPipe(string name,uint openMode,uint pipeMode,uint instances,uint outBuffer,uint inBuffer,uint timeout,ref SecurityAttributes security);
+
+    public static NamedPipeServerStream CreateLocalPipe(string name,string sid) {
+      IntPtr descriptor; uint size;
+      if(!ConvertStringSecurityDescriptorToSecurityDescriptor("D:P(A;;GA;;;SY)(A;;GA;;;"+sid+")S:(ML;;NW;;;ME)",1,out descriptor,out size))
+        throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+      try {
+        var security=new SecurityAttributes {length=Marshal.SizeOf(typeof(SecurityAttributes)),descriptor=descriptor,inherit=false};
+        // Duplex, overlapped, first-instance; byte stream, PIPE_REJECT_REMOTE_CLIENTS.
+        SafePipeHandle handle=CreateNamedPipe(@"\\.\pipe\"+name,0x40080003,8,1,65536,65536,0,ref security);
+        if(handle.IsInvalid) { int error=Marshal.GetLastWin32Error(); handle.Dispose(); throw new System.ComponentModel.Win32Exception(error); }
+        try { return new NamedPipeServerStream(PipeDirection.InOut,true,false,handle); }
+        catch { handle.Dispose(); throw; }
+      } finally { LocalFree(descriptor); }
+    }
+    public static void RequireDesktop() {
+      IntPtr desktop=OpenInputDesktop(0,false,1);
+      if(desktop==IntPtr.Zero) throw new BrokerError("DESKTOP_UNAVAILABLE","Unlock the desktop and finish any UAC prompt manually.");
+      try {
+        var name=new StringBuilder(128); int required;
+        if(!GetUserObjectInformation(desktop,2,name,256,out required) || !string.Equals(name.ToString(),"Default",StringComparison.OrdinalIgnoreCase))
+          throw new BrokerError("DESKTOP_UNAVAILABLE","Only the unlocked Default desktop is supported.");
+      } finally { CloseDesktop(desktop); }
+    }
+    public static void RequireReleasedInputs() {
+      foreach(int key in new[]{1,2,4,0x10,0x11,0x12,0x5b,0x5c})
+        if((GetAsyncKeyState(key)&0x8000)!=0) throw new BrokerError("INPUT_BUSY","Release mouse buttons and modifier keys before an action.");
+    }
+    public static Input Keyboard(ushort vk,ushort scan,uint flags) {
+      return new Input { type=1, data=new InputUnion {keyboard=new KeyboardInput {vk=vk,scan=scan,flags=flags}}};
+    }
+    public static Input Mouse(uint flags,uint data=0,int x=0,int y=0) {
+      return new Input {type=0,data=new InputUnion {mouse=new MouseInput {dx=x,dy=y,mouseData=data,flags=flags}}};
+    }
+    public static void Send(Input[] inputs) {
+      uint sent=SendInput((uint)inputs.Length,inputs,Marshal.SizeOf(typeof(Input)));
+      if(sent!=inputs.Length) {
+        // Release any keys/buttons that a partial submission might have left down.
+        var release=new List<Input>();
+        foreach(var input in inputs) {
+          if(input.type==1 && (input.data.keyboard.flags&2)==0)
+            release.Add(Keyboard(input.data.keyboard.vk,input.data.keyboard.scan,input.data.keyboard.flags|2));
+        }
+        release.Add(new Input {type=0,data=new InputUnion {mouse=new MouseInput {flags=4|0x10|0x40}}});
+        if(release.Count>0) SendInput((uint)release.Count,release.ToArray(),Marshal.SizeOf(typeof(Input)));
+        throw new BrokerError("INPUT_PARTIAL","SendInput submitted "+sent+" of "+inputs.Length+" events. Outcome is unknown; observe before retrying.");
+      }
+    }
+  }
+
+  internal sealed class Target {
+    public IntPtr Handle;
+    public int Pid;
+    public string Path,Created,Title;
+    public Rectangle Bounds;
+    public object Describe() { return new {hwnd=Handle.ToInt64().ToString("x"),pid=Pid,path=Path,processCreated=Created,title=Title,client=new{x=Bounds.X,y=Bounds.Y,width=Bounds.Width,height=Bounds.Height},foreground=Native.GetForegroundWindow()==Handle}; }
+  }
+  internal sealed class Observation {
+    public string Token;
+    public string FocusedWindow;
+    public Target Target;
+    public DateTime Expires;
+  }
+
+  internal sealed class TestWindow : Form {
+    public readonly TextBox Entry=new TextBox();
+    public readonly Button CounterButton=new Button();
+    public int Clicks;
+    public TestWindow() {
+      Text="Elevated Input Broker - Test Window"; ClientSize=new Size(600,220); StartPosition=FormStartPosition.CenterScreen;
+      var label=new Label {Text="Local elevated test only. Enter text, then click the counter.",Left=20,Top=20,Width=560,Height=30};
+      Entry.SetBounds(20,65,550,30);
+      CounterButton.SetBounds(20,120,220,45); CounterButton.Text="Click counter: 0";
+      CounterButton.Click+=(s,e)=>{Clicks++;CounterButton.Text="Click counter: "+Clicks;};
+      Controls.AddRange(new Control[]{label,Entry,CounterButton});
+    }
+    public object State() {
+      Rectangle entry=RectangleToClient(Entry.RectangleToScreen(Entry.ClientRectangle));
+      Rectangle button=RectangleToClient(CounterButton.RectangleToScreen(CounterButton.ClientRectangle));
+      return new {hwnd=Handle.ToInt64().ToString("x"),text=Entry.Text,clicks=Clicks,entry=new{x=entry.X+entry.Width/2,y=entry.Y+entry.Height/2},button=new{x=button.X+button.Width/2,y=button.Y+button.Height/2}};
+    }
+  }
+
+  internal sealed class BrokerForm : Form {
+    readonly string userSid,pipeName,token,root,statePath;
+    readonly int sessionId,lifetime,observationSeconds;
+    readonly Dictionary<int,Target> selectedApps=new Dictionary<int,Target>();
+    readonly DateTime? expires;
+    readonly Label statusLabel=new Label();
+    readonly ListBox recent=new ListBox();
+    readonly Button pauseButton=new Button();
+    readonly System.Windows.Forms.Timer timer=new System.Windows.Forms.Timer();
+    readonly List<string> screenshots=new List<string>();
+    readonly object pipeLock=new object();
+    NamedPipeServerStream activePipe;
+    volatile bool stopping;
+    bool paused;
+    Observation observation;
+    TestWindow test;
+    public BrokerForm() {
+      userSid=WindowsIdentity.GetCurrent().User.Value;
+      sessionId=Process.GetCurrentProcess().SessionId;
+      pipeName="ElevatedInputBroker-"+sessionId+"-"+Guid.NewGuid().ToString("N"); token=Protocol.RandomToken();
+      root=System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"ElevatedInputBroker");
+      statePath=System.IO.Path.Combine(root,"session-"+sessionId+".json");
+      var config=Protocol.Json().Deserialize<Dictionary<string,object>>(File.ReadAllText(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"broker-settings.json")));
+      lifetime=Protocol.Integer(config,"lifetimeMinutes"); observationSeconds=Protocol.Integer(config,"observationSeconds");
+      if(observationSeconds<5 || observationSeconds>60) throw new Exception("Invalid observation bounds.");
+      expires=Protocol.SessionExpiry(lifetime,DateTime.UtcNow);
+      Directory.CreateDirectory(root);
+      for(var directory=new DirectoryInfo(root);directory!=null;directory=directory.Parent)
+        if((directory.Attributes&FileAttributes.ReparsePoint)!=0)throw new Exception("Runtime directory ancestors must not be reparse points.");
+      var security=new DirectorySecurity(); security.SetAccessRuleProtection(true,false);
+      security.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(userSid),FileSystemRights.FullControl,InheritanceFlags.ContainerInherit|InheritanceFlags.ObjectInherit,PropagationFlags.None,AccessControlType.Allow));
+      security.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid,null),FileSystemRights.FullControl,InheritanceFlags.ContainerInherit|InheritanceFlags.ObjectInherit,PropagationFlags.None,AccessControlType.Allow));
+      Directory.SetAccessControl(root,security);
+      Text="Elevated Input Broker"; ClientSize=new Size(620,315); StartPosition=FormStartPosition.Manual;
+      Location=new Point(Screen.PrimaryScreen.WorkingArea.Left+24,Screen.PrimaryScreen.WorkingArea.Bottom-ClientSize.Height-70);
+      statusLabel.SetBounds(15,15,585,42);
+      var scope=new Label {Left=15,Top=60,Width=585,Height=35,Text="Choose a running app to allow input for this session.  Stop: Ctrl+Alt+Pause"};
+      pauseButton.SetBounds(15,100,175,36); pauseButton.Text="Pause input";
+      pauseButton.Click+=(s,e)=>{paused=!paused;observation=null;pauseButton.Text=paused?"Resume input":"Pause input";UpdateStatus();};
+      var testButton=new Button {Left=205,Top=100,Width=175,Height=36,Text="Open test window"};
+      testButton.Click+=(s,e)=>OpenTest();
+      var exitButton=new Button {Left=395,Top=100,Width=175,Height=36,Text="Exit broker"}; exitButton.Click+=(s,e)=>Close();
+      var addAppButton=new Button {Left=15,Top=145,Width=175,Height=36,Text="Add an app"};
+      addAppButton.Click+=(s,e)=>SelectApp();
+      var clearAppsButton=new Button {Left=205,Top=145,Width=175,Height=36,Text="Remove added apps"};
+      clearAppsButton.Click+=(s,e)=>{selectedApps.Clear();observation=null;Log("Removed all manually added apps.");};
+      recent.SetBounds(15,195,585,103);
+      Controls.AddRange(new Control[]{statusLabel,scope,pauseButton,testButton,exitButton,addAppButton,clearAppsButton,recent});
+      timer.Interval=1000; timer.Tick+=(s,e)=>{if(Protocol.SessionExpired(expires,DateTime.UtcNow))Close();else UpdateStatus();};
+      Shown+=(s,e)=> {
+        if(!Native.RegisterHotKey(Handle,1,0x4003,0x13)) Log("Emergency hotkey unavailable; use Pause/Exit buttons.");
+        UpdateStatus(); timer.Start(); Task.Run((Func<Task>)Serve);
+      };
+      FormClosing+=(s,e)=>Shutdown();
+    }
+    protected override void WndProc(ref Message m) {
+      if(m.Msg==0x0312) {paused=true;observation=null;pauseButton.Text="Resume input";UpdateStatus();Log("Paused by hotkey.");}
+      base.WndProc(ref m);
+    }
+    string ExpirationText() { return expires.HasValue?expires.Value.ToString("o"):null; }
+    void UpdateStatus() {
+      string duration=expires.HasValue?"Expires in "+Math.Max(0,(int)(expires.Value-DateTime.UtcNow).TotalMinutes)+" min":"Runs until Exit";
+      statusLabel.Text=(paused?"PAUSED":"READY")+" | Administrator | PID "+Process.GetCurrentProcess().Id+" | "+duration;
+    }
+    void Log(string message) {
+      recent.Items.Insert(0,DateTime.Now.ToString("HH:mm:ss")+" "+message);
+      while(recent.Items.Count>30) recent.Items.RemoveAt(recent.Items.Count-1);
+    }
+    void WriteState() {
+      string json=Protocol.Json().Serialize(new {version=1,appVersion=Protocol.AppVersion,brokerPid=Process.GetCurrentProcess().Id,sessionId=sessionId,elevated=true,pipeName=pipeName,token=token,neverExpires=!expires.HasValue,expiresAt=ExpirationText()});
+      File.WriteAllText(statePath,json,new UTF8Encoding(false));
+    }
+    void OpenTest() { if(test==null || test.IsDisposed){test=new TestWindow();test.Show();} else {test.Show();test.Activate();} }
+    void SelectApp() {
+      Native.RequireDesktop();
+      observation=null;
+      using(var dialog=new Form {Text="Select an app to control",Size=new Size(810,400),StartPosition=FormStartPosition.CenterParent})
+      using(var windows=new ListView {View=View.Details,FullRowSelect=true,MultiSelect=false,Left=12,Top=14,Width=765,Height=275}) {
+        windows.Columns.Add("Window",245);
+        windows.Columns.Add("Executable",508);
+        Native.EnumWindows((handle,data)=>{
+          if(!Native.IsWindowVisible(handle))return true;
+          try {
+            Target target=ReadTarget(handle,false);
+            if(target.Pid!=Process.GetCurrentProcess().Id && target.Title.Length!=0) {
+              var row=new ListViewItem(new[]{target.Title,target.Path}) {Tag=target};
+              windows.Items.Add(row);
+            }
+          } catch(BrokerError) {}
+          return true;
+        },IntPtr.Zero);
+        var add=new Button {Text="Allow selected app",Left=12,Top=305,Width=170,DialogResult=DialogResult.OK,Enabled=false};
+        var cancel=new Button {Text="Cancel",Left=200,Top=305,Width=100,DialogResult=DialogResult.Cancel};
+        windows.SelectedIndexChanged+=(s,e)=>{add.Enabled=windows.SelectedItems.Count==1;};
+        dialog.AcceptButton=add;dialog.CancelButton=cancel;
+        dialog.Controls.AddRange(new Control[]{windows,add,cancel});
+        if(dialog.ShowDialog(this)!=DialogResult.OK || windows.SelectedItems.Count!=1)return;
+        var selected=(Target)windows.SelectedItems[0].Tag;
+        try {
+          Target current=ReadTarget(selected.Handle,false);
+          if(!SameProcess(selected,current))throw new BrokerError("STALE_TARGET","The app changed before it was selected.");
+          selectedApps[current.Pid]=current;
+          Log("Added "+System.IO.Path.GetFileName(current.Path)+" for this session.");
+        } catch(BrokerError error) {MessageBox.Show(this,error.Message,"App could not be added");}
+      }
+    }
+    static bool SameProcess(Target left,Target right) {
+      return left.Pid==right.Pid && left.Created==right.Created && string.Equals(left.Path,right.Path,StringComparison.OrdinalIgnoreCase);
+    }
+    void Shutdown() {
+      if(stopping)return; stopping=true;timer.Stop(); observation=null;
+      Native.UnregisterHotKey(Handle,1);
+      lock(pipeLock) {if(activePipe!=null)activePipe.Dispose();}
+      if(test!=null && !test.IsDisposed)test.Close();
+      foreach(string file in screenshots) {try{File.Delete(file);}catch(IOException){}}
+      try {File.Delete(statePath);}catch(IOException){}
+    }
+    async Task Serve() {
+      try {
+        using(var pipe=Native.CreateLocalPipe(pipeName,userSid)) {
+          lock(pipeLock) {if(stopping)return;activePipe=pipe;}
+          WriteState();
+          while(!stopping) {
+            await pipe.WaitForConnectionAsync().ConfigureAwait(false);
+            var work=ProcessConnection(pipe);
+            if(await Task.WhenAny(work,Task.Delay(8000)).ConfigureAwait(false)!=work) {
+              pipe.Dispose(); try{await work.ConfigureAwait(false);}catch(Exception){}
+              throw new BrokerError("CLIENT_TIMEOUT","A client timed out. Restart the broker.");
+            } else {try{await work.ConfigureAwait(false);}catch(IOException){}catch(ObjectDisposedException){}}
+            if(stopping)return;
+            if(pipe.IsConnected)pipe.Disconnect();
+          }
+        }
+      } catch(Exception error) {
+        if(!stopping) {
+          try{File.Delete(statePath);}catch(IOException){}
+          BeginInvoke((Action)(()=>{Log("Server stopped: "+error.GetType().Name+". Exit and restart.");paused=true;UpdateStatus();}));
+        }
+      } finally {
+        lock(pipeLock){activePipe=null;}
+      }
+    }
+    async Task ProcessConnection(NamedPipeServerStream pipe) {
+      object response;
+      string requestId="";
+      try {
+        uint clientPid,clientSession;
+        if(!Native.GetNamedPipeClientProcessId(pipe.SafePipeHandle,out clientPid) || !Native.GetNamedPipeClientSessionId(pipe.SafePipeHandle,out clientSession) || clientPid==0 || clientSession!=sessionId)
+          throw new BrokerError("CLIENT_DENIED","A local client in the same session is required.");
+        string clientSid=null;
+        pipe.RunAsClient(()=>{using(var identity=WindowsIdentity.GetCurrent(true))clientSid=identity.User.Value;});
+        if(clientSid!=userSid)throw new BrokerError("CLIENT_DENIED","The client must use the same Windows account.");
+        var bytes=new List<byte>(); var one=new byte[1];
+        while(true) {
+          if(await pipe.ReadAsync(one,0,1).ConfigureAwait(false)==0) throw new BrokerError("INVALID_FRAME","Request ended before its newline.");
+          if(one[0]==10)break;
+          if(bytes.Count>=Protocol.MaximumFrame) throw new BrokerError("FRAME_TOO_LARGE","Request exceeds 64 KiB.");
+          bytes.Add(one[0]);
+        }
+        var utf8=new UTF8Encoding(false,true);
+        var request=Protocol.Json().Deserialize<Dictionary<string,object>>(utf8.GetString(bytes.ToArray()));
+        if(request==null)throw new BrokerError("INVALID_REQUEST","Expected a JSON object.");
+        requestId=Protocol.String(request,"id");
+        if(requestId.Length<1 || requestId.Length>80)throw new BrokerError("INVALID_REQUEST","Invalid request ID.");
+        if(!Protocol.TokenEquals(token,Protocol.String(request,"token"))) throw new BrokerError("AUTH_FAILED","Invalid session token.");
+        string command=Protocol.String(request,"command");
+        object result=Invoke((Func<object>)(()=>Dispatch(command,request)));
+        response=new {id=requestId,ok=true,result=result};
+      } catch(Exception e) {
+        while(e is System.Reflection.TargetInvocationException && e.InnerException!=null)e=e.InnerException;
+        var known=e as BrokerError;
+        response=new {id=requestId,ok=false,error=new {code=known==null?"REQUEST_FAILED":known.Code,message=known==null?"Request failed without submitting another action.":known.Message}};
+      }
+      byte[] output=Encoding.UTF8.GetBytes(Protocol.Json().Serialize(response)+"\n");
+      await pipe.WriteAsync(output,0,output.Length).ConfigureAwait(false);
+      await pipe.FlushAsync().ConfigureAwait(false);
+      // DisconnectNamedPipe discards unread bytes. Wait until the client has
+      // consumed this reply; the enclosing 8-second deadline bounds this wait.
+      await Task.Run((Action)pipe.WaitForPipeDrain).ConfigureAwait(false);
+    }
+    object Dispatch(string command,Dictionary<string,object> request) {
+      if(stopping || Protocol.SessionExpired(expires,DateTime.UtcNow))throw new BrokerError("EXPIRED","Broker expired.");
+      if(command=="status")return new {appVersion=Protocol.AppVersion,elevated=true,pid=Process.GetCurrentProcess().Id,sessionId=sessionId,paused=paused,neverExpires=!expires.HasValue,expiresAt=ExpirationText(),pointerSize=IntPtr.Size,inputStructSize=Marshal.SizeOf(typeof(Native.Input)),selectedApps=selectedApps.Values.Select(app=>new{app.Pid,app.Path}).ToArray()};
+      if(command=="pause") {paused=true;observation=null;pauseButton.Text="Resume input";UpdateStatus();return new{paused=true};}
+      if(command=="shutdown") {
+        var shutdownTimer=new System.Windows.Forms.Timer {Interval=500};
+        shutdownTimer.Tick+=(s,e)=>{shutdownTimer.Stop();shutdownTimer.Dispose();Close();};shutdownTimer.Start();
+        return new{shuttingDown=true};
+      }
+      if(command=="open_test_window") {OpenTest();return test.State();}
+      if(command=="test_state") {if(test==null || test.IsDisposed)throw new BrokerError("NO_TEST_WINDOW","Open the test window first.");return test.State();}
+      Native.RequireDesktop();
+      if(command=="windows") {
+        var windows=new List<object>();
+        Native.EnumWindows((hwnd,data)=>{if(Native.IsWindowVisible(hwnd)){try{windows.Add(ReadTarget(hwnd).Describe());}catch(BrokerError){}}return true;},IntPtr.Zero);
+        return new{windows=windows};
+      }
+      Target target=ReadTarget(ParseHandle(Protocol.String(request,"hwnd")));
+      if(command=="focus") {
+        observation=null;
+        if(Native.IsIconic(target.Handle))Native.ShowWindow(target.Handle,9);
+        Native.SetForegroundWindow(target.Handle);
+        if(Native.GetForegroundWindow()!=target.Handle)throw new BrokerError("FOREGROUND_DENIED","Click the target window manually, then observe again.");
+        return ReadTarget(target.Handle).Describe();
+      }
+      if(command=="observe")return Observe(target);
+      bool pointer=command=="click" || command=="move" || command=="scroll" || command=="drag";
+      if(!pointer && command!="type_text" && command!="key" && command!="key_sequence")
+        throw new BrokerError("UNKNOWN_COMMAND","Unsupported command.");
+      if(paused)throw new BrokerError("PAUSED","Resume input with the broker's own button.");
+      Observation previous=observation;observation=null;
+      if(previous==null || !Protocol.TokenEquals(previous.Token,Protocol.String(request,"observation")))throw new BrokerError("OBSERVATION_REQUIRED","Observe the target before each input; observations are single-use.");
+      if(previous.Expires<DateTime.UtcNow || previous.Target.Handle!=target.Handle || previous.Target.Pid!=target.Pid || previous.Target.Created!=target.Created || previous.Target.Bounds!=target.Bounds)
+        throw new BrokerError("STALE_OBSERVATION","The target changed or observation expired. Observe again.");
+      RequireForeground(target);Native.RequireReleasedInputs();
+      if(pointer) {
+        Native.Input[] inputs=PointerInputs(target,command,request);
+        RequireForeground(target);Native.Send(inputs);
+      } else if(command=="key_sequence") {
+        Native.Input[][] sequence=Protocol.KeySequence(request);
+        IntPtr focus=RequireFocusedControl(target);
+        if(focus.ToInt64().ToString("x")!=previous.FocusedWindow)
+          throw new BrokerError("FOCUS_CHANGED","Observe the intended control again.");
+        int submitted=0;
+        foreach(var chord in sequence) {
+          try {
+            RequireForeground(target);
+            if(RequireFocusedControl(target)!=focus)throw new BrokerError("FOCUS_CHANGED","The focused control changed.");
+            Native.RequireReleasedInputs();
+            Native.Send(chord);
+            submitted++;
+            if(submitted<sequence.Length)Thread.Sleep(80);
+          } catch(BrokerError error) {
+            throw new BrokerError(error.Code,"Key sequence stopped after "+submitted+" completed chords: "+error.Message);
+          }
+        }
+        Log("Key sequence submitted to PID "+target.Pid+"; verify the result.");
+        return new {submitted=true,submittedChords=submitted,target=target.Describe(),verificationRequired=true};
+      } else {
+        IntPtr focus=RequireFocusedControl(target);
+        if(focus.ToInt64().ToString("x")!=previous.FocusedWindow)
+          throw new BrokerError("FOCUS_CHANGED","Observe the intended control again.");
+        var inputs=new List<Native.Input>();
+        if(command=="type_text") {
+          string text=Protocol.String(request,"text");Protocol.ValidateText(text);
+          foreach(char c in text){inputs.Add(Native.Keyboard(0,c,4));inputs.Add(Native.Keyboard(0,c,6));}
+        } else {
+          inputs.AddRange(Protocol.KeyInputs(Protocol.String(request,"key")));
+        }
+        RequireForeground(target);
+        if(RequireFocusedControl(target)!=focus)throw new BrokerError("FOCUS_CHANGED","The focused control changed.");
+        Native.Send(inputs.ToArray());
+      }
+      Log(command+" submitted to PID "+target.Pid+"; verify the result.");
+      return new {submitted=true,target=target.Describe(),verificationRequired=true};
+    }
+    Native.Input[] PointerInputs(Target target,string command,Dictionary<string,object> request) {
+      int x=Protocol.Integer(request,"x"),y=Protocol.Integer(request,"y");
+      var inputs=new List<Native.Input> {MoveInput(target,x,y)};
+      if(command=="move")return inputs.ToArray();
+      if(command=="scroll") {
+        int delta=Protocol.ScrollDelta(Protocol.Integer(request,"steps"));
+        string axis=request.ContainsKey("axis")?Protocol.String(request,"axis"):"vertical";
+        if(axis!="vertical" && axis!="horizontal")throw new BrokerError("INVALID_SCROLL","Select vertical or horizontal.");
+        inputs.Add(Native.Mouse(axis=="vertical"?0x800u:0x1000u,unchecked((uint)delta)));
+        return inputs.ToArray();
+      }
+      uint[] flags=Protocol.MouseButtonFlags(request.ContainsKey("button")?Protocol.String(request,"button"):"left");
+      if(command=="drag") {
+        int toX=Protocol.Integer(request,"toX"),toY=Protocol.Integer(request,"toY");
+        inputs.Add(Native.Mouse(flags[0]));
+        const int steps=16;
+        for(int step=1;step<=steps;step++) {
+          int nextX=(int)(x+((long)toX-x)*step/steps),nextY=(int)(y+((long)toY-y)*step/steps);
+          inputs.Add(MoveInput(target,nextX,nextY));
+        }
+        inputs.Add(Native.Mouse(flags[1]));
+      } else {
+        int count=request.ContainsKey("count")?Protocol.Integer(request,"count"):1;
+        if(count<1 || count>2)throw new BrokerError("INVALID_CLICK_COUNT","Use one or two clicks.");
+        for(int i=0;i<count;i++) {
+          inputs.Add(Native.Mouse(flags[0]));
+          inputs.Add(Native.Mouse(flags[1]));
+        }
+      }
+      return inputs.ToArray();
+    }
+    Native.Input MoveInput(Target target,int x,int y) {
+      if(x<0 || y<0 || x>=target.Bounds.Width || y>=target.Bounds.Height)
+        throw new BrokerError("OUT_OF_BOUNDS","Pointer actions must stay inside the observed client area.");
+      var point=new Native.Point(target.Bounds.X+x,target.Bounds.Y+y);
+      IntPtr hit=Native.WindowFromPoint(point);
+      if(hit==IntPtr.Zero)throw new BrokerError("TARGET_OCCLUDED","No visible target at the pointer position.");
+      IntPtr root=Native.GetAncestor(hit,2);
+      if(root!=target.Handle) {
+        Target popup=ReadTarget(root,false);
+        // Some non-activating menus use a separate untitled popup in the same process.
+        bool sameWindowGroup=Native.GetAncestor(root,3)==target.Handle;
+        bool isUntitledPopup=popup.Title.Length==0 && (Native.GetWindowLong(root,-16)&unchecked((int)0x80000000))!=0;
+        if(!SameProcess(target,popup) || (!sameWindowGroup && !isUntitledPopup))
+          throw new BrokerError("TARGET_OCCLUDED","The point is covered by another window.");
+      }
+      Rectangle desktop=SystemInformation.VirtualScreen;
+      if(!desktop.Contains(point.X,point.Y))
+        throw new BrokerError("OUT_OF_BOUNDS","The point is outside the virtual screen.");
+      int ax=(int)Math.Round((point.X-desktop.X)*65535.0/Math.Max(1,desktop.Width-1));
+      int ay=(int)Math.Round((point.Y-desktop.Y)*65535.0/Math.Max(1,desktop.Height-1));
+      return Native.Mouse(0xc001,0,ax,ay);
+    }
+    object Observe(Target target) {
+      RequireForeground(target);
+      Rectangle screen=SystemInformation.VirtualScreen;
+      if(target.Bounds.Width<1 || target.Bounds.Height<1 || (long)target.Bounds.Width*target.Bounds.Height>32000000 || !screen.Contains(target.Bounds))throw new BrokerError("TARGET_NOT_VISIBLE","The complete client area must be on screen and at most 32 megapixels.");
+      string file=System.IO.Path.Combine(root,"frame-"+Guid.NewGuid().ToString("N")+".png");
+      using(var bitmap=new Bitmap(target.Bounds.Width,target.Bounds.Height)) {
+        using(Graphics graphics=Graphics.FromImage(bitmap))graphics.CopyFromScreen(target.Bounds.Location,Point.Empty,target.Bounds.Size,CopyPixelOperation.SourceCopy);
+        bitmap.Save(file,ImageFormat.Png);
+      }
+      screenshots.Add(file);
+      while(screenshots.Count>20){try{File.Delete(screenshots[0]);}catch(IOException){}screenshots.RemoveAt(0);}
+      RequireForeground(target);
+      string focused=FocusedWindow(target);
+      observation=new Observation {Token=Protocol.RandomToken(),Target=target,Expires=DateTime.UtcNow.AddSeconds(observationSeconds),FocusedWindow=focused};
+      return new {target=target.Describe(),observation=observation.Token,expiresAt=observation.Expires.ToString("o"),screenshotPath=file,screenshotKind="visible client area; may include overlays",coordinates="client physical pixels",focusedWindow=focused};
+    }
+    static string FocusedWindow(Target target) {
+      uint pid; uint thread=Native.GetWindowThreadProcessId(target.Handle,out pid);
+      var info=new Native.GuiThreadInfo {size=Marshal.SizeOf(typeof(Native.GuiThreadInfo))};
+      return Native.GetGUIThreadInfo(thread,out info)?info.focus.ToInt64().ToString("x"):null;
+    }
+    static void RequireForeground(Target target) {
+      Native.RequireDesktop();
+      if(Native.GetForegroundWindow()!=target.Handle || Native.IsIconic(target.Handle))throw new BrokerError("FOREGROUND_CHANGED","Target must remain the foreground window. Observe again.");
+    }
+    static IntPtr RequireFocusedControl(Target target) {
+      uint pid;uint thread=Native.GetWindowThreadProcessId(target.Handle,out pid);
+      var info=new Native.GuiThreadInfo {size=Marshal.SizeOf(typeof(Native.GuiThreadInfo))};
+      if(!Native.GetGUIThreadInfo(thread,out info) || info.focus==IntPtr.Zero || Native.GetAncestor(info.focus,2)!=target.Handle)
+        throw new BrokerError("FOCUS_UNVERIFIED","Click the intended control, observe its focus, then type.");
+      var className=new StringBuilder(256);Native.GetClassName(info.focus,className,256);
+      bool passwordEdit=className.ToString().IndexOf("EDIT",StringComparison.OrdinalIgnoreCase)>=0 && (Native.GetWindowLong(info.focus,-16)&0x20)!=0;
+      if(passwordEdit)
+        throw new BrokerError("PASSWORD_FIELD","Enter passwords manually in the target app.");
+      return info.focus;
+    }
+    static IntPtr ParseHandle(string text) {
+      long value;
+      if(text.Length>16 || !long.TryParse(text,System.Globalization.NumberStyles.HexNumber,System.Globalization.CultureInfo.InvariantCulture,out value) || value==0)
+        throw new BrokerError("INVALID_TARGET","Invalid window handle.");
+      return new IntPtr(value);
+    }
+    Target ReadTarget(IntPtr hwnd,bool requireAllowed=true) {
+      if(!Native.IsWindow(hwnd) || Native.GetAncestor(hwnd,2)!=hwnd)throw new BrokerError("INVALID_TARGET","Select a current top-level window returned by windows.");
+      uint pid;Native.GetWindowThreadProcessId(hwnd,out pid);
+      uint targetSession;
+      if(!Native.ProcessIdToSessionId(pid,out targetSession) || targetSession!=(uint)sessionId)
+        throw new BrokerError("TARGET_DENIED","The target must be in this Windows session.");
+      string path,created;
+      IntPtr process=Native.OpenProcess(0x1000,false,(int)pid);
+      if(process==IntPtr.Zero)throw new BrokerError("TARGET_UNREADABLE","Cannot read target identity.");
+      try {
+        var buffer=new StringBuilder(32768);uint length=32768;
+        long birth,exit,kernel,user;
+        if(!Native.QueryFullProcessImageName(process,0,buffer,ref length) || !Native.GetProcessTimes(process,out birth,out exit,out kernel,out user))
+          throw new BrokerError("TARGET_UNREADABLE","Cannot verify the executable and process creation time.");
+        path=System.IO.Path.GetFullPath(buffer.ToString());created=birth.ToString(System.Globalization.CultureInfo.InvariantCulture);
+      } finally {Native.CloseHandle(process);}
+      var title=new StringBuilder(512);Native.GetWindowText(hwnd,title,512);
+      Native.Rect rect;var origin=new Native.Point(0,0);
+      if(!Native.GetClientRect(hwnd,out rect) || !Native.ClientToScreen(hwnd,ref origin))throw new BrokerError("TARGET_UNREADABLE","Cannot read target geometry.");
+      var target=new Target {Handle=hwnd,Pid=(int)pid,Path=path,Created=created,Title=title.ToString(),Bounds=new Rectangle(origin.X,origin.Y,rect.Right-rect.Left,rect.Bottom-rect.Top)};
+      bool ownTest=test!=null && !test.IsDisposed && test.Handle==hwnd && pid==Process.GetCurrentProcess().Id;
+      Target selected;
+      bool picked=selectedApps.TryGetValue(target.Pid,out selected) && SameProcess(selected,target);
+      if(requireAllowed && !ownTest && !picked)
+        throw new BrokerError("TARGET_DENIED","Select the app in the broker first.");
+      return target;
+    }
+  }
+
+  internal static class Program {
+    [STAThread] static void Main() {
+      try {
+        var principal=new WindowsPrincipal(WindowsIdentity.GetCurrent());
+        if(!principal.IsInRole(WindowsBuiltInRole.Administrator))throw new Exception("Launch with Start-Broker.ps1 and approve the Windows UAC prompt.");
+        string name="Local\\ElevatedInputBroker-"+WindowsIdentity.GetCurrent().User.Value+"-"+Process.GetCurrentProcess().SessionId;
+        bool created;
+        using(var mutex=new Mutex(true,name,out created)) {
+          if(!created)throw new Exception("A broker is already running in this session.");
+          try {Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);Application.Run(new BrokerForm());}
+          finally {mutex.ReleaseMutex();}
+        }
+      } catch(Exception e) {MessageBox.Show(e.Message,"Elevated Input Broker",MessageBoxButtons.OK,MessageBoxIcon.Error);}
+    }
+  }
+}

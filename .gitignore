@@ -1,0 +1,7 @@
+/bin/
+/tests/*.exe
+/tests/*.json
+/obj/
+.env
+.env.*
+/broker-settings.local.json
