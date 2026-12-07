@@ -121,6 +121,7 @@ internal static class ProtocolTests {
       File.WriteAllText(mappingFile,"{\"example-pin\":\"FIXTURE_PIN\",\"example\":\"not-an-env-key\"}");
       Reject(()=>Protocol.ReadCredentialBinding(mappingFile,"example"),"CREDENTIAL_INVALID");
       var simplePin=Protocol.ReadCredentialBinding(mappingFile,"example-pin");
+      Check(simplePin.PasswordControl==null,"A plain alias uses the default password control validation");
       var simpleDigits=Protocol.ReadCredentialInputs(credentialFile,simplePin,0,4);
       Check(simpleDigits.Length==8 && simpleDigits[0].data.keyboard.vk=='0' && simpleDigits[6].data.keyboard.vk=='8',
         "Digit entry resolves a plain alias to its own stored value");
@@ -174,6 +175,23 @@ internal static class ProtocolTests {
       Reject(()=>scopedKey.RequireWindow(otherTarget),"CREDENTIAL_TARGET_DENIED");
       Reject(()=>pinBinding.RequireWindow(
         new Target {Path=target.Path,Title="Example App (other screen)"}),"CREDENTIAL_TARGET_DENIED");
+      var customControl=new Dictionary<string,object> {
+        {"className","ExampleCustomInput"},{"controlId",123},{"parentControlId",45},{"ancestorTitle","Account Lookup"}
+      };
+      pinEntry.Add("passwordControl",customControl);
+      File.WriteAllText(mappingFile,Protocol.Json().Serialize(namedKeys));
+      var customPin=Protocol.ReadCredentialBinding(mappingFile,"example-pin");
+      customPin.RequireWindow(target);
+      Reject(()=>customPin.RequireWindow(otherTarget),"CREDENTIAL_TARGET_DENIED");
+      Check(customPin.PasswordControl.AncestorTitle=="Account Lookup" &&
+        customPin.PasswordControl.Matches("ExampleCustomInput",123,45),"An explicit password control is scoped to its account screen and IDs");
+      Check(!customPin.PasswordControl.Matches("OtherInput",123,45),"Another input class is denied");
+      Check(!customPin.PasswordControl.Matches("ExampleCustomInput",124,45),"Another input control is denied");
+      Check(!customPin.PasswordControl.Matches("ExampleCustomInput",123,46),"The same control ID under another parent is denied");
+      customControl["parentControlId"]=0;
+      File.WriteAllText(mappingFile,Protocol.Json().Serialize(namedKeys));
+      Reject(()=>Protocol.ReadCredentialBinding(mappingFile,"example-pin"),"CREDENTIAL_INVALID");
+      pinEntry.Remove("passwordControl");
       ancestor["titlePrefixes"]=new[]{""};
       File.WriteAllText(mappingFile,Protocol.Json().Serialize(namedKeys));
       Reject(()=>Protocol.ReadCredentialBinding(mappingFile,"example-pin"),"CREDENTIAL_INVALID");

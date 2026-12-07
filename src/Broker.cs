@@ -18,8 +18,8 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
 
-[assembly: System.Reflection.AssemblyVersion("1.5.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.5.1.0")]
+[assembly: System.Reflection.AssemblyVersion("1.5.2.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.5.2.0")]
 
 namespace ElevatedInputBroker {
   internal sealed class BrokerError : Exception {
@@ -27,9 +27,20 @@ namespace ElevatedInputBroker {
     public BrokerError(string code, string message) : base(message) { Code=code; }
   }
 
+  internal sealed class CredentialControl {
+    public string ClassName,AncestorTitle;
+    public int ControlId,ParentControlId;
+
+    public bool Matches(string className,int controlId,int parentControlId) {
+      return string.Equals(ClassName,className,StringComparison.Ordinal) &&
+        ControlId==controlId && ParentControlId==parentControlId;
+    }
+  }
+
   internal sealed class CredentialBinding {
     public string EnvironmentKey,ExecutablePath,WindowTitle,AncestorClass;
     public string[] AncestorTitlePrefixes;
+    public CredentialControl PasswordControl;
 
     public void RequireWindow(Target target) {
       if(ExecutablePath!=null && (!string.Equals(ExecutablePath,target.Path,StringComparison.OrdinalIgnoreCase) ||
@@ -138,7 +149,27 @@ namespace ElevatedInputBroker {
         if(binding.AncestorTitlePrefixes.Any(prefix=>string.IsNullOrWhiteSpace(prefix) || prefix.Length>=511))
           throw new BrokerError("CREDENTIAL_INVALID","Ancestor window title prefixes must be nonblank strings shorter than 511 characters.");
       }
+      if(entry.TryGetValue("passwordControl",out scope)) {
+        var control=scope as Dictionary<string,object>;
+        if(control==null)
+          throw new BrokerError("CREDENTIAL_INVALID","Expected an object for passwordControl.");
+        string ancestorTitle=CredentialSetting(control,"ancestorTitle");
+        if(ancestorTitle.Length>=511)
+          throw new BrokerError("CREDENTIAL_INVALID","The password control's ancestor title must be shorter than 511 characters.");
+        binding.PasswordControl=new CredentialControl {
+          ClassName=CredentialSetting(control,"className"),
+          AncestorTitle=ancestorTitle,
+          ControlId=CredentialControlId(control,"controlId"),
+          ParentControlId=CredentialControlId(control,"parentControlId")
+        };
+      }
       return binding;
+    }
+    static int CredentialControlId(Dictionary<string,object> entry,string name) {
+      object value;
+      if(!entry.TryGetValue(name,out value) || !(value is int) || (int)value<=0)
+        throw new BrokerError("CREDENTIAL_INVALID","Expected a positive integer password control ID: "+name);
+      return (int)value;
     }
     static string CredentialSetting(Dictionary<string,object> entry,string name) {
       object value;
@@ -306,6 +337,7 @@ namespace ElevatedInputBroker {
     [DllImport("user32.dll",CharSet=CharSet.Unicode,SetLastError=true)] internal static extern bool GetUserObjectInformation(IntPtr handle,int index,StringBuilder result,int length,out int required);
     [DllImport("user32.dll")] internal static extern bool CloseDesktop(IntPtr handle);
     [DllImport("kernel32.dll",SetLastError=true)] internal static extern IntPtr OpenProcess(uint access,bool inherit,int pid);
+    [DllImport("user32.dll")] internal static extern int GetDlgCtrlID(IntPtr window);
     [DllImport("advapi32.dll",SetLastError=true)] static extern bool OpenProcessToken(IntPtr process,uint access,out IntPtr token);
     internal static bool ProcessBelongsToUser(IntPtr process,string sid) {
       const uint tokenQuery=0x0008;
@@ -808,6 +840,8 @@ namespace ElevatedInputBroker {
       if(!string.Equals(previous.Target.Title,target.Title,StringComparison.Ordinal))
         throw new BrokerError("STALE_OBSERVATION","The window title changed. Observe again.");
       var binding=Protocol.ReadCredentialBinding(credentialMapFile,Protocol.String(request,"credential"));
+      if(savedKey && binding.PasswordControl!=null)
+        throw new BrokerError("CREDENTIAL_TARGET_DENIED","Registered password controls support saved digit input.");
       IntPtr focus=RequireCredentialControl(target,binding);
       string focusText=focus.ToInt64().ToString("x");
       if(previous.FocusedWindow!=focusText || Protocol.String(request,"focusedWindow")!=focusText)
@@ -942,18 +976,23 @@ namespace ElevatedInputBroker {
       Native.RequireDesktop();
       if(Native.GetForegroundWindow()!=target.Handle || Native.IsIconic(target.Handle))throw new BrokerError("FOREGROUND_CHANGED","Target must remain the foreground window. Observe again.");
     }
-    static IntPtr RequireFocusedControl(Target target,bool forSavedCredential=false) {
+    static IntPtr ReadFocusedControl(Target target) {
       uint pid;uint thread=Native.GetWindowThreadProcessId(target.Handle,out pid);
       var info=new Native.GuiThreadInfo {size=Marshal.SizeOf(typeof(Native.GuiThreadInfo))};
       if(!Native.GetGUIThreadInfo(thread,out info) || info.focus==IntPtr.Zero || Native.GetAncestor(info.focus,2)!=target.Handle)
         throw new BrokerError("FOCUS_UNVERIFIED","Click the intended control, observe its focus, then type.");
-      var className=new StringBuilder(256);Native.GetClassName(info.focus,className,256);
-      bool edit=className.ToString().IndexOf("EDIT",StringComparison.OrdinalIgnoreCase)>=0;
-      if(forSavedCredential && (!edit || !Native.HasPasswordMask(info.focus)))
-        throw new BrokerError("PASSWORD_FIELD_REQUIRED","Focus a masked edit control in the selected window.");
-      if(!forSavedCredential && edit && (Native.GetWindowLong(info.focus,-16)&0x20)!=0)
-        throw new BrokerError("PASSWORD_FIELD","Enter passwords manually in the target app.");
       return info.focus;
+    }
+    static string ControlClass(IntPtr control) {
+      var className=new StringBuilder(256);
+      Native.GetClassName(control,className,className.Capacity);
+      return className.ToString();
+    }
+    static IntPtr RequireFocusedControl(Target target) {
+      IntPtr focus=ReadFocusedControl(target);
+      if(ControlClass(focus).IndexOf("EDIT",StringComparison.OrdinalIgnoreCase)>=0 && (Native.GetWindowLong(focus,-16)&0x20)!=0)
+        throw new BrokerError("PASSWORD_FIELD","Enter passwords manually in the target app.");
+      return focus;
     }
     static string LocalConfigPath(Dictionary<string,object> config,string key) {
       object setting;
@@ -962,13 +1001,23 @@ namespace ElevatedInputBroker {
     }
     static IntPtr RequireCredentialControl(Target target,CredentialBinding binding) {
       binding.RequireWindow(target);
-      IntPtr focus=RequireFocusedControl(target,true);
+      IntPtr focus=ReadFocusedControl(target);
       uint pid;
       Native.GetWindowThreadProcessId(focus,out pid);
       if(pid!=(uint)target.Pid)
         throw new BrokerError("FOCUS_UNVERIFIED","The password field must belong to the selected process.");
-      if(binding.AncestorClass!=null && !MatchesCredentialAncestor(target,binding,focus))
+      if(binding.AncestorClass!=null && !MatchesCredentialAncestor(target,focus,binding.MatchesAncestor))
         throw new BrokerError("CREDENTIAL_TARGET_DENIED","The password field is outside the registered child window.");
+      string className=ControlClass(focus);
+      var registered=binding.PasswordControl;
+      if(registered!=null) {
+        IntPtr parent=Native.GetAncestor(focus,1);
+        if(parent==IntPtr.Zero || !registered.Matches(className,Native.GetDlgCtrlID(focus),Native.GetDlgCtrlID(parent)) ||
+           !MatchesCredentialAncestor(target,focus,(ancestorClass,title)=>string.Equals(registered.AncestorTitle,title,StringComparison.Ordinal)))
+          throw new BrokerError("CREDENTIAL_TARGET_DENIED","Focus the registered password control on its approved screen.");
+      } else if(className.IndexOf("EDIT",StringComparison.OrdinalIgnoreCase)<0 || !Native.HasPasswordMask(focus)) {
+        throw new BrokerError("PASSWORD_FIELD_REQUIRED","Focus a masked edit control in the selected window.");
+      }
       return focus;
     }
     void RequireCredentialFocus(Target target,CredentialBinding binding,IntPtr focus) {
@@ -977,7 +1026,7 @@ namespace ElevatedInputBroker {
       if(!SameProcess(target,current) || RequireCredentialControl(current,binding)!=focus)
         throw new BrokerError("FOCUS_CHANGED","Password field focus changed.");
     }
-    static bool MatchesCredentialAncestor(Target target,CredentialBinding binding,IntPtr focus) {
+    static bool MatchesCredentialAncestor(Target target,IntPtr focus,Func<string,string,bool> matches) {
       const uint getParent=1;
       var className=new StringBuilder(256);
       var title=new StringBuilder(512);
@@ -989,7 +1038,7 @@ namespace ElevatedInputBroker {
         className.Clear();title.Clear();
         Native.GetClassName(parent,className,className.Capacity);
         Native.GetWindowText(parent,title,title.Capacity);
-        if(binding.MatchesAncestor(className.ToString(),title.ToString()))return true;
+        if(matches(className.ToString(),title.ToString()))return true;
       }
       return false;
     }

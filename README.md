@@ -84,6 +84,24 @@ The `type_saved_digits` and `type_saved_digits_paced` commands use the same key 
 
 Use `type_saved_digits` with the same parameters except `-IntervalMs` to send the selected digits together. `-Offset` must match the current length of the password field.
 
+For an application that masks numeric passwords in its own control, bind the alias to the executable, exact window title, and the specific control on that screen. The broker uses this identity to validate the field before sending saved digits.
+
+```json
+{
+  "example-pin": {
+    "environmentKey": "MY_APP_PIN",
+    "executablePath": "C:\\Apps\\Example\\Example.exe",
+    "windowTitle": "Example App",
+    "passwordControl": {
+      "className": "ExamplePasswordInput",
+      "controlId": 123,
+      "parentControlId": 45,
+      "ancestorTitle": "Account Lookup"
+    }
+  }
+}
+```
+
 ## Runtime
 
 The broker accepts local named-pipe requests from the same Windows user and session. Commands use the interactive Windows desktop. Input actions require a recent single-use observation and the foreground target. The broker captures the visible client area, which can include overlapping content. Runtime state and images are stored under `%LOCALAPPDATA%\ElevatedInputBroker`.
