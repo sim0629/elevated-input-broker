@@ -347,6 +347,12 @@ namespace ElevatedInputBroker {
     public static Input Mouse(uint flags,uint data=0,int x=0,int y=0) {
       return new Input {type=0,data=new InputUnion {mouse=new MouseInput {dx=x,dy=y,mouseData=data,flags=flags}}};
     }
+    public static bool HasPasswordMask(IntPtr edit) {
+      UIntPtr result;
+      // EM_GETPASSWORDCHAR returns the masking character, never the field contents.
+      return SendMessageTimeout(edit,0x00d2,UIntPtr.Zero,IntPtr.Zero,3,500,out result)!=IntPtr.Zero &&
+        result!=UIntPtr.Zero;
+    }
     public static void RequirePasswordLength(IntPtr edit,int expectedLength) {
       UIntPtr result;
       // WM_GETTEXTLENGTH checks the count without reading the password contents.
@@ -821,17 +827,17 @@ namespace ElevatedInputBroker {
       Native.RequireDesktop();
       if(Native.GetForegroundWindow()!=target.Handle || Native.IsIconic(target.Handle))throw new BrokerError("FOREGROUND_CHANGED","Target must remain the foreground window. Observe again.");
     }
-    static IntPtr RequireFocusedControl(Target target,bool requirePassword=false) {
+    static IntPtr RequireFocusedControl(Target target,bool forSavedCredential=false) {
       uint pid;uint thread=Native.GetWindowThreadProcessId(target.Handle,out pid);
       var info=new Native.GuiThreadInfo {size=Marshal.SizeOf(typeof(Native.GuiThreadInfo))};
       if(!Native.GetGUIThreadInfo(thread,out info) || info.focus==IntPtr.Zero || Native.GetAncestor(info.focus,2)!=target.Handle)
         throw new BrokerError("FOCUS_UNVERIFIED","Click the intended control, observe its focus, then type.");
       var className=new StringBuilder(256);Native.GetClassName(info.focus,className,256);
-      bool passwordEdit=className.ToString().IndexOf("EDIT",StringComparison.OrdinalIgnoreCase)>=0 && (Native.GetWindowLong(info.focus,-16)&0x20)!=0;
-      if(passwordEdit && !requirePassword)
+      bool edit=className.ToString().IndexOf("EDIT",StringComparison.OrdinalIgnoreCase)>=0;
+      if(forSavedCredential && (!edit || !Native.HasPasswordMask(info.focus)))
+        throw new BrokerError("PASSWORD_FIELD_REQUIRED","Focus a masked edit control in the selected window.");
+      if(!forSavedCredential && edit && (Native.GetWindowLong(info.focus,-16)&0x20)!=0)
         throw new BrokerError("PASSWORD_FIELD","Enter passwords manually in the target app.");
-      if(requirePassword && !passwordEdit)
-        throw new BrokerError("PASSWORD_FIELD_REQUIRED","Focus the password field in the selected window.");
       return info.focus;
     }
     static string LocalConfigPath(Dictionary<string,object> config,string key) {

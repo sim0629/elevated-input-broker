@@ -62,7 +62,7 @@ Map each alias to the environment key holding its encrypted value. In this examp
 
 Existing object entries continue to enforce their configured window restrictions.
 
-Use **Add an app** to approve the running app. Choose the target window from `windows` and use its `hwnd` as `$target`. Focus its empty Windows password field and take a fresh observation. The command fills the field without submitting the form.
+Use **Add an app** to approve the running app. Choose the target window from `windows` and use its `hwnd` as `$target`. Focus its empty password field and take a fresh observation. The broker checks that the focused Edit control reports a masking character. The command fills the field without submitting the form.
 
 ```powershell
 $frame = .\Invoke-Broker.ps1 -Command observe -Hwnd $target | ConvertFrom-Json

@@ -163,6 +163,11 @@ internal static class ProtocolTests {
     byte[] wideDigits=System.Security.Cryptography.ProtectedData.Protect(
       System.Text.Encoding.Unicode.GetBytes("01\uff198"),null,System.Security.Cryptography.DataProtectionScope.CurrentUser);
     Reject(()=>Protocol.CredentialInputs(wideDigits),"CREDENTIAL_INVALID");
+    using(var edit=new System.Windows.Forms.TextBox()) {
+      Check(!Native.HasPasswordMask(edit.Handle),"An unmasked edit does not accept a saved credential");
+      edit.PasswordChar='*';
+      Check(Native.HasPasswordMask(edit.Handle),"A masked edit reports its password character");
+    }
     Console.WriteLine("PASS: "+checks+" protocol and ABI checks; process pointer size "+IntPtr.Size);
   }
 }
