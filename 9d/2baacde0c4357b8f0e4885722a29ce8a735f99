@@ -1,0 +1,40 @@
+src/Broker.cs
+  s_44e7cd23181a7e::t_f455944cce7096 309,442,482,497-498,528,530,532,586,588-609,611-618,620-637
+  s_44e7cd23181a7e::t_7ed522d865a009 18,395-441
+  s_44e7cd23181a7e::t_6b8537f4ddc2ef 310-318,1002,1008-1009,1017-1027,1032-1033
+  s_44e7cd23181a7e::t_1125bd164ab048 21-22,495,516,557,561,610,1047-1054
+  s_44e7cd23181a7e::t_b7f8fbb6f62698 519,527,529,576-579,582,619
+  s_44e7cd23181a7e::t_5b571f9b036b21 443-444
+tests/ProtocolTests.cs
+  s_44e7cd23181a7e::t_a03032df70b011 4,7,16-45,47
+README.md
+  s_44e7cd23181a7e::t_5014897a5ae94b 14,67
+  s_44e7cd23181a7e::t_e48e301d9c1f5f 16
+  s_f0c59f6662a124::t_4a552e3d099af4 15
+Build.ps1
+  s_44e7cd23181a7e::t_a36f7a9f703095 6,8
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "9d2baacde0c4357b8f0e4885722a29ce8a735f99",
+  "prompts": {},
+  "sessions": {
+    "s_44e7cd23181a7e": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a24ec3-7125-7c10-b220-1c0a484bd855",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "sim0629 <1014342+sim0629@users.noreply.github.com>"
+    },
+    "s_f0c59f6662a124": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a23c11-c9f4-7e43-90ac-7c55a1ccfa8a",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "sim0629 <1014342+sim0629@users.noreply.github.com>"
+    }
+  }
+}
