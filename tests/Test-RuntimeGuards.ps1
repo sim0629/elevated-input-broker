@@ -76,6 +76,11 @@ if($CheckConnectionRecovery) {
     $after=Invoke-BrokerRequest -Request @{command='status'}
     if($after.pid -ne $before.pid -or $after.paused -ne $before.paused){throw 'The connection timeout changed the broker instance or its pause state.'}
     $checks.Add('client_timeout_recovered_in_same_session')
+    for($index=0;$index -lt 30;$index++) {
+      $next=Invoke-BrokerRequest -Request @{command='status'}
+      if($next.pid -ne $before.pid -or $next.paused -ne $before.paused){throw 'A short client session changed the broker state.'}
+    }
+    $checks.Add('consecutive_connections_recovered')
   } finally { $stalled.Dispose() }
 }
 [PSCustomObject]@{passed=$checks.ToArray();realInputSubmitted=$false}

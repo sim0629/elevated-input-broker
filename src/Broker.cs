@@ -18,8 +18,8 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
 
-[assembly: System.Reflection.AssemblyVersion("1.5.5.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.5.5.0")]
+[assembly: System.Reflection.AssemblyVersion("1.5.6.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.5.6.0")]
 
 namespace ElevatedInputBroker {
   internal sealed class BrokerError : Exception {
@@ -727,23 +727,19 @@ namespace ElevatedInputBroker {
               activePipe=pipe;
               if(!published) { WriteState();published=true; }
             }
-            while(!stopping) {
-              await pipe.WaitForConnectionAsync().ConfigureAwait(false);
-              bool completed=await PipeConnection.Run(pipe,cancellation=>ProcessConnection(pipe,cancellation),8000).ConfigureAwait(false);
-              if(stopping)return;
-              if(!completed) {
-                BeginInvoke((Action)(()=>Log("Client connection timed out and was reset. Observe before retrying.")));
-                break;
-              }
-              try { if(pipe.IsConnected)pipe.Disconnect(); }
-              catch(IOException) { break; }
-            }
+            await pipe.WaitForConnectionAsync().ConfigureAwait(false);
+            bool completed=await PipeConnection.Run(pipe,cancellation=>ProcessConnection(pipe,cancellation),8000).ConfigureAwait(false);
+            if(!completed && !stopping)
+              BeginInvoke((Action)(()=>Log("Client connection timed out and was reset. Observe before retrying.")));
           }
         }
       } catch(Exception error) {
         if(!stopping) {
           try{File.Delete(statePath);}catch(IOException){}
-          BeginInvoke((Action)(()=>{Log("Server stopped: "+error.GetType().Name+". Exit and restart.");paused=true;UpdateStatus();}));
+          var brokerError=error as BrokerError;
+          var nativeError=error as System.ComponentModel.Win32Exception;
+          string detail=brokerError!=null?brokerError.Code:nativeError!=null?"Win32 "+nativeError.NativeErrorCode:error.GetType().Name;
+          BeginInvoke((Action)(()=>{Log("Server stopped ("+detail+"). Exit and restart.");paused=true;UpdateStatus();}));
         }
       } finally {
         lock(pipeLock){activePipe=null;}
