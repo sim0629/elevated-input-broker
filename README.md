@@ -119,6 +119,8 @@ For an application that masks numeric passwords in its own control, bind the ali
 
 The broker accepts local named-pipe requests from the same Windows user and session. Commands use the interactive Windows desktop. Input actions require a recent single-use observation and the foreground target. The broker captures the visible client area, which can include overlapping content. Runtime state and images are stored under `%LOCALAPPDATA%\ElevatedInputBroker`.
 
+An incomplete or timed-out client connection is closed after eight seconds. The broker accepts a fresh connection in the same session and keeps its current app approvals and pause state. If an input command reports a timeout, observe the target again to verify its outcome before retrying.
+
 `broker-settings.json` controls the startup settings. Set `lifetimeMinutes` to `0` to run until Exit, or to `1`–`120` for a timed session. `observationSeconds` is the observation lifetime, from `5` to `60`. Run `Build.ps1` to copy updated settings to the build directory.
 
 ## Tests

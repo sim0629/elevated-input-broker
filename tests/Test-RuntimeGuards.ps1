@@ -1,4 +1,4 @@
-param([string]$TargetHwnd)
+param([string]$TargetHwnd,[switch]$CheckConnectionRecovery)
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
 Import-Module (Join-Path $root 'BrokerClient.psm1') -Force
@@ -58,5 +58,24 @@ if($TargetHwnd) {
     if($_.Exception.Message -notmatch 'Broker OBSERVATION_REQUIRED:'){throw}
     $checks.Add('consumed_observation_rejected')
   }
+}
+if($CheckConnectionRecovery) {
+  $before=Invoke-BrokerRequest -Request @{command='status'}
+  $stalled=[IO.Pipes.NamedPipeClientStream]::new('.', $session.pipeName,[IO.Pipes.PipeDirection]::InOut,[IO.Pipes.PipeOptions]::Asynchronous,[Security.Principal.TokenImpersonationLevel]::Identification)
+  try {
+    $stalled.Connect(3000)
+    $stalled.WriteByte(123)
+    $byte=[byte[]]::new(1)
+    $closed=$stalled.ReadAsync($byte,0,1)
+    try {
+      if(!$closed.Wait(12000)){throw 'The broker did not close the incomplete connection.'}
+      if($closed.GetAwaiter().GetResult() -ne 0){throw 'The incomplete request unexpectedly returned data.'}
+    } catch {
+      if($_.Exception.GetBaseException() -isnot [IO.IOException]){throw}
+    }
+    $after=Invoke-BrokerRequest -Request @{command='status'}
+    if($after.pid -ne $before.pid -or $after.paused -ne $before.paused){throw 'The connection timeout changed the broker instance or its pause state.'}
+    $checks.Add('client_timeout_recovered_in_same_session')
+  } finally { $stalled.Dispose() }
 }
 [PSCustomObject]@{passed=$checks.ToArray();realInputSubmitted=$false}

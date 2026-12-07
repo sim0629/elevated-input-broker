@@ -1,8 +1,11 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Pipes;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.Threading.Tasks;
 using ElevatedInputBroker;
 using Microsoft.Win32;
 internal static class ProtocolTests {
@@ -43,7 +46,45 @@ internal static class ProtocolTests {
       Directory.Delete(directory);
     }
   }
+  static void TestPipeTimeoutRecovery() {
+    string name="ElevatedInputBrokerTests-"+Guid.NewGuid().ToString("N");
+    string sid=WindowsIdentity.GetCurrent().User.Value;
+    using(var abandoned=new NamedPipeClientStream(".",name,PipeDirection.InOut,PipeOptions.Asynchronous)) {
+      using(var pipe=Native.CreateLocalPipe(name,sid)) {
+        var accepted=pipe.WaitForConnectionAsync();
+        abandoned.Connect(2000);
+        Check(accepted.Wait(2000),"First test client connected");
+        var connection=PipeConnection.Run(pipe,async cancellation=>{
+          var one=new byte[1];
+          await pipe.ReadAsync(one,0,one.Length,cancellation);
+        },150);
+        Check(connection.Wait(3000) && !connection.Result,"An incomplete request must time out and release the pipe");
+      }
+
+      // Keep the first client open while a fresh connection uses the same name.
+      using(var pipe=Native.CreateLocalPipe(name,sid))
+      using(var healthy=new NamedPipeClientStream(".",name,PipeDirection.InOut,PipeOptions.Asynchronous)) {
+        var accepted=pipe.WaitForConnectionAsync();
+        healthy.Connect(2000);
+        Check(accepted.Wait(2000),"Second client connected without restarting");
+        var connection=PipeConnection.Run(pipe,async cancellation=>{
+          var one=new byte[1];
+          int length=await pipe.ReadAsync(one,0,one.Length,cancellation);
+          if(length!=1)throw new IOException("Missing test request");
+          await pipe.WriteAsync(one,0,one.Length,cancellation);
+          await pipe.ReadAsync(one,0,one.Length,cancellation);
+        },3000);
+        healthy.WriteByte(72);
+        var reply=new byte[1];
+        var read=healthy.ReadAsync(reply,0,reply.Length);
+        Check(read.Wait(2000) && read.Result==1 && reply[0]==72,"The second client received its reply");
+        healthy.Dispose();
+        Check(connection.Wait(2000) && connection.Result,"Closing a normal client completes its request");
+      }
+    }
+  }
   static void Main() {
+    TestPipeTimeoutRecovery();
     TestRememberedApps();
     Check(Protocol.AppVersion==typeof(Protocol).Assembly.GetName().Version.ToString(3),"Reported app version follows the binary version");
     Check(Protocol.TokenEquals("abc","abc"),"Matching token");

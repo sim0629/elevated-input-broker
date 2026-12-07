@@ -18,8 +18,8 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
 
-[assembly: System.Reflection.AssemblyVersion("1.5.4.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.5.4.0")]
+[assembly: System.Reflection.AssemblyVersion("1.5.5.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.5.5.0")]
 
 namespace ElevatedInputBroker {
   internal sealed class BrokerError : Exception {
@@ -528,6 +528,22 @@ namespace ElevatedInputBroker {
     }
   }
 
+  internal static class PipeConnection {
+    public static async Task<bool> Run(NamedPipeServerStream pipe,Func<CancellationToken,Task> process,int timeoutMilliseconds) {
+      using(var cancellation=new CancellationTokenSource()) {
+        Task work=process(cancellation.Token);
+        bool completed=await Task.WhenAny(work,Task.Delay(timeoutMilliseconds,cancellation.Token)).ConfigureAwait(false)==work;
+        cancellation.Cancel();
+        if(!completed)pipe.Dispose();
+        try { await work.ConfigureAwait(false); }
+        catch(IOException) {}
+        catch(ObjectDisposedException) {}
+        catch(OperationCanceledException) { if(completed)throw; }
+        return completed;
+      }
+    }
+  }
+
   internal sealed class BrokerForm : Form {
     readonly string userSid,pipeName,token,root,statePath,credentialFile,credentialMapFile;
     readonly int sessionId,lifetime,observationSeconds;
@@ -703,18 +719,25 @@ namespace ElevatedInputBroker {
     }
     async Task Serve() {
       try {
-        using(var pipe=Native.CreateLocalPipe(pipeName,userSid)) {
-          lock(pipeLock) {if(stopping)return;activePipe=pipe;}
-          WriteState();
-          while(!stopping) {
-            await pipe.WaitForConnectionAsync().ConfigureAwait(false);
-            var work=ProcessConnection(pipe);
-            if(await Task.WhenAny(work,Task.Delay(8000)).ConfigureAwait(false)!=work) {
-              pipe.Dispose(); try{await work.ConfigureAwait(false);}catch(Exception){}
-              throw new BrokerError("CLIENT_TIMEOUT","A client timed out. Restart the broker.");
-            } else {try{await work.ConfigureAwait(false);}catch(IOException){}catch(ObjectDisposedException){}}
-            if(stopping)return;
-            if(pipe.IsConnected)pipe.Disconnect();
+        bool published=false;
+        while(!stopping) {
+          using(var pipe=Native.CreateLocalPipe(pipeName,userSid)) {
+            lock(pipeLock) {
+              if(stopping)return;
+              activePipe=pipe;
+              if(!published) { WriteState();published=true; }
+            }
+            while(!stopping) {
+              await pipe.WaitForConnectionAsync().ConfigureAwait(false);
+              bool completed=await PipeConnection.Run(pipe,cancellation=>ProcessConnection(pipe,cancellation),8000).ConfigureAwait(false);
+              if(stopping)return;
+              if(!completed) {
+                BeginInvoke((Action)(()=>Log("Client connection timed out and was reset. Observe before retrying.")));
+                break;
+              }
+              try { if(pipe.IsConnected)pipe.Disconnect(); }
+              catch(IOException) { break; }
+            }
           }
         }
       } catch(Exception error) {
@@ -726,7 +749,7 @@ namespace ElevatedInputBroker {
         lock(pipeLock){activePipe=null;}
       }
     }
-    async Task ProcessConnection(NamedPipeServerStream pipe) {
+    async Task ProcessConnection(NamedPipeServerStream pipe,CancellationToken cancellation) {
       object response;
       string requestId="";
       try {
@@ -738,7 +761,7 @@ namespace ElevatedInputBroker {
         if(clientSid!=userSid)throw new BrokerError("CLIENT_DENIED","The client must use the same Windows account.");
         var bytes=new List<byte>(); var one=new byte[1];
         while(true) {
-          if(await pipe.ReadAsync(one,0,1).ConfigureAwait(false)==0) throw new BrokerError("INVALID_FRAME","Request ended before its newline.");
+          if(await pipe.ReadAsync(one,0,1,cancellation).ConfigureAwait(false)==0) throw new BrokerError("INVALID_FRAME","Request ended before its newline.");
           if(one[0]==10)break;
           if(bytes.Count>=Protocol.MaximumFrame) throw new BrokerError("FRAME_TOO_LARGE","Request exceeds 64 KiB.");
           bytes.Add(one[0]);
@@ -750,19 +773,32 @@ namespace ElevatedInputBroker {
         if(requestId.Length<1 || requestId.Length>80)throw new BrokerError("INVALID_REQUEST","Invalid request ID.");
         if(!Protocol.TokenEquals(token,Protocol.String(request,"token"))) throw new BrokerError("AUTH_FAILED","Invalid session token.");
         string command=Protocol.String(request,"command");
-        object result=Invoke((Func<object>)(()=>Dispatch(command,request)));
+        object result=await DispatchOnUi(command,request,cancellation).ConfigureAwait(false);
         response=new {id=requestId,ok=true,result=result};
       } catch(Exception e) {
         while(e is System.Reflection.TargetInvocationException && e.InnerException!=null)e=e.InnerException;
         var known=e as BrokerError;
         response=new {id=requestId,ok=false,error=new {code=known==null?"REQUEST_FAILED":known.Code,message=known==null?"Request failed without submitting another action.":known.Message}};
       }
+      cancellation.ThrowIfCancellationRequested();
       byte[] output=Encoding.UTF8.GetBytes(Protocol.Json().Serialize(response)+"\n");
-      await pipe.WriteAsync(output,0,output.Length).ConfigureAwait(false);
-      await pipe.FlushAsync().ConfigureAwait(false);
-      // DisconnectNamedPipe discards unread bytes. Wait until the client has
-      // consumed this reply; the enclosing 8-second deadline bounds this wait.
-      await Task.Run((Action)pipe.WaitForPipeDrain).ConfigureAwait(false);
+      await pipe.WriteAsync(output,0,output.Length,cancellation).ConfigureAwait(false);
+      // The client closes after reading its reply. An async read lets us
+      // bound that wait without blocking in WaitForPipeDrain.
+      var endOfConnection=new byte[1];
+      await pipe.ReadAsync(endOfConnection,0,1,cancellation).ConfigureAwait(false);
+    }
+    async Task<object> DispatchOnUi(string command,Dictionary<string,object> request,CancellationToken cancellation) {
+      var completion=new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
+      using(cancellation.Register(()=>completion.TrySetCanceled())) {
+        cancellation.ThrowIfCancellationRequested();
+        BeginInvoke((Action)(()=>{
+          if(cancellation.IsCancellationRequested)return;
+          try { completion.TrySetResult(Dispatch(command,request)); }
+          catch(Exception error) { completion.TrySetException(error); }
+        }));
+        return await completion.Task.ConfigureAwait(false);
+      }
     }
     object Dispatch(string command,Dictionary<string,object> request) {
       if(stopping || Protocol.SessionExpired(expires,DateTime.UtcNow))throw new BrokerError("EXPIRED","Broker expired.");

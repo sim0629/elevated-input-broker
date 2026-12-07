@@ -45,7 +45,7 @@ function Send-BrokerRequest {
     $writer.AutoFlush=$true
     $writer.WriteLine($json)
     $pending=$reader.ReadLineAsync()
-    if(-not $pending.Wait(7000)){throw 'Broker response timed out; action outcome is unknown. Observe before retrying.'}
+    if(-not $pending.Wait(10000)){throw 'Broker response timed out; action outcome is unknown. Observe before retrying.'}
     $line=$pending.GetAwaiter().GetResult()
     if($null -eq $line -or $line.Length -gt 65536){throw 'Invalid broker response; observe before retrying.'}
     $response=$line | ConvertFrom-Json
