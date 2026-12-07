@@ -1,11 +1,16 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Runtime.InteropServices;
 using ElevatedInputBroker;
 internal static class ProtocolTests {
   static int checks;
   static void Check(bool condition,string message){checks++;if(!condition)throw new Exception(message);}
   static void Reject(Action action,string code){try{action();throw new Exception("Expected "+code);}catch(BrokerError e){Check(e.Code==code,"Wrong rejection: "+e.Code);}}
+  static string EncryptFixture(byte[] bytes) {
+    return BitConverter.ToString(System.Security.Cryptography.ProtectedData.Protect(
+      bytes,null,System.Security.Cryptography.DataProtectionScope.CurrentUser)).Replace("-","");
+  }
   static void Main() {
     Check(Protocol.AppVersion==typeof(Protocol).Assembly.GetName().Version.ToString(3),"Reported app version follows the binary version");
     Check(Protocol.TokenEquals("abc","abc"),"Matching token");
@@ -51,6 +56,113 @@ internal static class ProtocolTests {
     Check(Protocol.SessionExpired(now,now),"Timed session expires at deadline");
     Reject(()=>Protocol.SessionExpiry(-1,now),"INVALID_CONFIG");
     Reject(()=>Protocol.SessionExpiry(121,now),"INVALID_CONFIG");
+    Check(Protocol.CredentialInterval(100)==100,"A 100 ms digit input interval is accepted");
+    Reject(()=>Protocol.CredentialInterval(49),"INVALID_KEY_INTERVAL");
+    Reject(()=>Protocol.CredentialInterval(1501),"INVALID_KEY_INTERVAL");
+    const string testDigits="0198";
+    byte[] fake=System.Text.Encoding.Unicode.GetBytes(testDigits);
+    byte[] protectedFake=System.Security.Cryptography.ProtectedData.Protect(fake,null,System.Security.Cryptography.DataProtectionScope.CurrentUser);
+    var secretInputs=Protocol.CredentialInputs(protectedFake);
+    Check(secretInputs.Length==8,"One key press and release for each credential digit");
+    for(int i=0;i<testDigits.Length;i++) {
+      var down=secretInputs[i*2].data.keyboard;
+      var up=secretInputs[i*2+1].data.keyboard;
+      Check(secretInputs[i*2].type==1 && secretInputs[i*2+1].type==1 &&
+        down.vk==testDigits[i] && up.vk==testDigits[i] &&
+        down.scan==0 && up.scan==0 && down.flags==0 && up.flags==2,
+        "Credential digit emits top-row keyboard events, including leading zero");
+    }
+    var prefix=Protocol.CredentialInputs(protectedFake,0,3);
+    Check(prefix.Length==6 && prefix[0].data.keyboard.vk=='0' && prefix[4].data.keyboard.vk=='9' &&
+      prefix[5].data.keyboard.flags==2,"Prefix sends exactly three digits with no extra keys");
+    var tail=Protocol.CredentialInputs(protectedFake,3,1);
+    Check(tail.Length==2 && tail[0].data.keyboard.vk=='8',"Offset selects the requested digit");
+    Reject(()=>Protocol.CredentialInputs(protectedFake,3,2),"INVALID_DIGIT_RANGE");
+    string fixtureDirectory=Path.Combine(Path.GetTempPath(),"broker-credentials-"+Guid.NewGuid().ToString("N"));
+    string mappingFile=Path.Combine(fixtureDirectory,"mapping.json");
+    string credentialFile=Path.Combine(fixtureDirectory,"fixture.env");
+    Directory.CreateDirectory(fixtureDirectory);
+    try {
+      Reject(()=>Protocol.ReadCredentialBinding(mappingFile,"example"),"CREDENTIAL_UNAVAILABLE");
+      File.WriteAllText(credentialFile,"OTHER_PIN=00\nFIXTURE_PIN="+BitConverter.ToString(protectedFake).Replace("-",""));
+      File.WriteAllText(mappingFile,"{\"example-pin\":\"FIXTURE_PIN\",\"example\":\"not-an-env-key\"}");
+      Reject(()=>Protocol.ReadCredentialBinding(mappingFile,"example"),"CREDENTIAL_INVALID");
+      var simplePin=Protocol.ReadCredentialBinding(mappingFile,"example-pin");
+      var simpleDigits=Protocol.ReadCredentialInputs(credentialFile,simplePin,0,4);
+      Check(simpleDigits.Length==8 && simpleDigits[0].data.keyboard.vk=='0' && simpleDigits[6].data.keyboard.vk=='8',
+        "Digit entry resolves a plain alias to its own stored value");
+      Array.Clear(simpleDigits,0,simpleDigits.Length);
+      File.WriteAllText(mappingFile,"{");
+      Reject(()=>Protocol.ReadCredentialBinding(mappingFile,"example"),"CREDENTIAL_INVALID");
+
+      const string testKey="01-한\U0001f642!";
+      var target=new Target {Path=@"C:\Program Files\Example\Example.exe",Title="Example App"};
+      var keyEntry=new Dictionary<string,object> {
+        {"environmentKey","FIXTURE_KEY"},{"executablePath",target.Path.ToUpperInvariant()},{"windowTitle",target.Title}
+      };
+      var ancestor=new Dictionary<string,object> {
+        {"className","ExamplePanel"},{"titlePrefixes",new[]{"Unlock ","Connect "}}
+      };
+      var pinEntry=new Dictionary<string,object>(keyEntry) {
+        {"ancestorWindow",ancestor}
+      };
+      pinEntry["environmentKey"]="FIXTURE_PIN";
+      var namedKeys=new Dictionary<string,object>{{"example-key","FIXTURE_KEY"},{"scoped-key",keyEntry},{"example-pin",pinEntry}};
+      File.WriteAllText(mappingFile,Protocol.Json().Serialize(namedKeys));
+      File.AppendAllText(credentialFile,"\nFIXTURE_KEY="+EncryptFixture(System.Text.Encoding.Unicode.GetBytes(testKey)));
+      var keyBinding=Protocol.ReadCredentialBinding(mappingFile,"example-key");
+      keyBinding.RequireWindow(target);
+      var otherTarget=new Target {Path=@"C:\Another\Example.exe",Title="Another Window"};
+      keyBinding.RequireWindow(otherTarget);
+      Check(keyBinding.ExecutablePath==null && keyBinding.WindowTitle==null && keyBinding.AncestorClass==null,
+        "A plain alias leaves window selection to the caller");
+      var keyInputs=Protocol.ReadSavedKeyInputs(credentialFile,keyBinding);
+      Check(keyInputs.Length==testKey.Length*2,"Named keys emit the full Unicode value from their own mapping");
+      for(int i=0;i<testKey.Length;i++) {
+        var down=keyInputs[i*2].data.keyboard;
+        var up=keyInputs[i*2+1].data.keyboard;
+        Check(down.vk==0 && up.vk==0 && down.scan==testKey[i] && up.scan==testKey[i] &&
+          down.flags==4 && up.flags==6,"Named keys emit Unicode press and release without submission");
+      }
+      Array.Clear(keyInputs,0,keyInputs.Length);
+      var pinBinding=Protocol.ReadCredentialBinding(mappingFile,"example-pin");
+      pinBinding.RequireWindow(target);
+      var digits=Protocol.ReadCredentialInputs(credentialFile,pinBinding,0,4);
+      Check(digits.Length==8 && digits[0].data.keyboard.vk=='0' && digits[6].data.keyboard.vk=='8',
+        "Digit entry reads its own value using the same binding format");
+      Array.Clear(digits,0,digits.Length);
+      Check(pinBinding.MatchesAncestor("ExamplePanel","Unlock session"),"First registered child title prefix");
+      Check(pinBinding.MatchesAncestor("ExamplePanel","Connect session"),"Second registered child title prefix");
+      Check(!pinBinding.MatchesAncestor("ExamplePanel","Unrelated screen"),"Unregistered child title");
+      Check(!pinBinding.MatchesAncestor("OtherPanel","Unlock session"),"Unregistered child class");
+      Reject(()=>Protocol.ReadCredentialBinding(mappingFile,"missing-key"),"CREDENTIAL_DENIED");
+      var scopedKey=Protocol.ReadCredentialBinding(mappingFile,"scoped-key");
+      scopedKey.RequireWindow(target);
+      Reject(()=>scopedKey.RequireWindow(otherTarget),"CREDENTIAL_TARGET_DENIED");
+      Reject(()=>pinBinding.RequireWindow(
+        new Target {Path=target.Path,Title="Example App (other screen)"}),"CREDENTIAL_TARGET_DENIED");
+      ancestor["titlePrefixes"]=new[]{""};
+      File.WriteAllText(mappingFile,Protocol.Json().Serialize(namedKeys));
+      Reject(()=>Protocol.ReadCredentialBinding(mappingFile,"example-pin"),"CREDENTIAL_INVALID");
+      namedKeys.Remove("example-key");
+      File.WriteAllText(mappingFile,Protocol.Json().Serialize(namedKeys));
+      Reject(()=>Protocol.ReadCredentialBinding(mappingFile,"example-key"),"CREDENTIAL_DENIED");
+      File.WriteAllText(credentialFile,"FIXTURE_KEY="+EncryptFixture(System.Text.Encoding.Unicode.GetBytes("text\n")));
+      Reject(()=>Protocol.ReadSavedKeyInputs(credentialFile,keyBinding),"CREDENTIAL_INVALID");
+      File.WriteAllText(credentialFile,"FIXTURE_KEY="+EncryptFixture(new byte[]{0x00,0xd8}));
+      Reject(()=>Protocol.ReadSavedKeyInputs(credentialFile,keyBinding),"CREDENTIAL_INVALID");
+    } finally {
+      File.Delete(credentialFile);
+      File.Delete(mappingFile);
+      Directory.Delete(fixtureDirectory);
+    }
+    Array.Clear(prefix,0,prefix.Length);Array.Clear(tail,0,tail.Length);
+    Array.Clear(fake,0,fake.Length);Array.Clear(secretInputs,0,secretInputs.Length);
+    byte[] wrongLength=System.Security.Cryptography.ProtectedData.Protect(new byte[2],null,System.Security.Cryptography.DataProtectionScope.CurrentUser);
+    Reject(()=>Protocol.CredentialInputs(wrongLength),"CREDENTIAL_INVALID");
+    byte[] wideDigits=System.Security.Cryptography.ProtectedData.Protect(
+      System.Text.Encoding.Unicode.GetBytes("01\uff198"),null,System.Security.Cryptography.DataProtectionScope.CurrentUser);
+    Reject(()=>Protocol.CredentialInputs(wideDigits),"CREDENTIAL_INVALID");
     Console.WriteLine("PASS: "+checks+" protocol and ABI checks; process pointer size "+IntPtr.Size);
   }
 }

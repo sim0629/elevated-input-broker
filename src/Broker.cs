@@ -26,6 +26,21 @@ namespace ElevatedInputBroker {
     public BrokerError(string code, string message) : base(message) { Code=code; }
   }
 
+  internal sealed class CredentialBinding {
+    public string EnvironmentKey,ExecutablePath,WindowTitle,AncestorClass;
+    public string[] AncestorTitlePrefixes;
+
+    public void RequireWindow(Target target) {
+      if(ExecutablePath!=null && (!string.Equals(ExecutablePath,target.Path,StringComparison.OrdinalIgnoreCase) ||
+         !string.Equals(WindowTitle,target.Title,StringComparison.Ordinal)))
+        throw new BrokerError("CREDENTIAL_TARGET_DENIED","This credential is registered to a different executable or window title.");
+    }
+    public bool MatchesAncestor(string className,string title) {
+      return AncestorTitlePrefixes!=null && string.Equals(AncestorClass,className,StringComparison.Ordinal) && title.Length<511 &&
+        AncestorTitlePrefixes.Any(prefix=>title.StartsWith(prefix,StringComparison.Ordinal));
+    }
+  }
+
   internal static class Protocol {
     public const int MaximumFrame=65536;
     public static string AppVersion { get { return typeof(Protocol).Assembly.GetName().Version.ToString(3); } }
@@ -56,6 +71,123 @@ namespace ElevatedInputBroker {
       return minutes==0 ? (DateTime?)null : now.AddMinutes(minutes);
     }
     public static bool SessionExpired(DateTime? expires,DateTime now) { return expires.HasValue && now>=expires.Value; }
+    public static int CredentialInterval(int milliseconds) {
+      if(milliseconds<50 || milliseconds>1500)
+        throw new BrokerError("INVALID_KEY_INTERVAL","Select a key interval of 50–1500 milliseconds.");
+      return milliseconds;
+    }
+    public static Native.Input[] CredentialInputs(byte[] encrypted,int offset=0,int count=4) {
+      if(offset<0 || offset>3 || count<1 || count>4-offset)
+        throw new BrokerError("INVALID_DIGIT_RANGE","Select one to four digits inside the stored credential.");
+      byte[] plain=ProtectedData.Unprotect(encrypted,null,DataProtectionScope.CurrentUser);
+      try {
+        if(plain.Length!=8)throw new BrokerError("CREDENTIAL_INVALID","Expected a four-digit credential.");
+        for(int i=0;i<4;i++)if(plain[i*2]<'0' || plain[i*2]>'9' || plain[i*2+1]!=0)
+          throw new BrokerError("CREDENTIAL_INVALID","Expected a four-digit credential.");
+        var inputs=new Native.Input[count*2];
+        for(int i=0;i<count;i++) {
+          // ASCII digit values are also the virtual-key codes for the top number row.
+          ushort key=plain[(offset+i)*2];
+          inputs[i*2]=Native.Keyboard(key,0,0);
+          inputs[i*2+1]=Native.Keyboard(key,0,2);
+        }
+        return inputs;
+      } finally {Array.Clear(plain,0,plain.Length);}
+    }
+    public static CredentialBinding ReadCredentialBinding(string mappingFile,string name) {
+      if(mappingFile==null || !File.Exists(mappingFile) || new FileInfo(mappingFile).Length>MaximumFrame)
+        throw new BrokerError("CREDENTIAL_UNAVAILABLE","Configured local credential mapping is unavailable.");
+
+      Dictionary<string,object> mapping;
+      try {
+        mapping=Json().Deserialize<Dictionary<string,object>>(File.ReadAllText(mappingFile));
+      } catch(ArgumentException) {
+        mapping=null;
+      } catch(InvalidOperationException) {
+        mapping=null;
+      }
+      if(mapping==null)throw new BrokerError("CREDENTIAL_INVALID","Expected a JSON object in the local credential mapping.");
+
+      object configuredKey;
+      if(!mapping.TryGetValue(name,out configuredKey))
+        throw new BrokerError("CREDENTIAL_DENIED","Unknown configured credential.");
+      var entry=configuredKey as Dictionary<string,object>;
+      string environmentKey=entry==null?configuredKey as string:CredentialSetting(entry,"environmentKey");
+      if(!System.Text.RegularExpressions.Regex.IsMatch(environmentKey??"",@"\A[A-Za-z_][A-Za-z0-9_]*\z"))
+        throw new BrokerError("CREDENTIAL_INVALID","Expected an environment key for the configured credential.");
+      var binding=new CredentialBinding {EnvironmentKey=environmentKey};
+      if(entry==null)return binding;
+
+      binding.ExecutablePath=CredentialSetting(entry,"executablePath");
+      binding.WindowTitle=CredentialSetting(entry,"windowTitle");
+      if(binding.WindowTitle.Length>=511)
+        throw new BrokerError("CREDENTIAL_INVALID","The exact window title must be shorter than 511 characters.");
+
+      object scope;
+      if(entry.TryGetValue("ancestorWindow",out scope)) {
+        var ancestor=scope as Dictionary<string,object>;
+        if(ancestor==null)
+          throw new BrokerError("CREDENTIAL_INVALID","Expected an object for ancestorWindow.");
+        binding.AncestorClass=CredentialSetting(ancestor,"className");
+        object values;
+        var prefixes=ancestor.TryGetValue("titlePrefixes",out values)?values as System.Collections.IList:null;
+        if(prefixes==null || prefixes.Count==0)
+          throw new BrokerError("CREDENTIAL_INVALID","Expected a nonempty list of ancestor window title prefixes.");
+        binding.AncestorTitlePrefixes=prefixes.Cast<object>().Select(value=>value as string).ToArray();
+        if(binding.AncestorTitlePrefixes.Any(prefix=>string.IsNullOrWhiteSpace(prefix) || prefix.Length>=511))
+          throw new BrokerError("CREDENTIAL_INVALID","Ancestor window title prefixes must be nonblank strings shorter than 511 characters.");
+      }
+      return binding;
+    }
+    static string CredentialSetting(Dictionary<string,object> entry,string name) {
+      object value;
+      string text=entry.TryGetValue(name,out value)?value as string:null;
+      if(string.IsNullOrWhiteSpace(text))
+        throw new BrokerError("CREDENTIAL_INVALID","Expected a nonblank credential setting: "+name);
+      return text;
+    }
+    public static Native.Input[] ReadCredentialInputs(string credentialFile,CredentialBinding binding,int offset,int count) {
+      return ReadProtectedCredential(credentialFile,binding.EnvironmentKey,encrypted=>CredentialInputs(encrypted,offset,count));
+    }
+    public static Native.Input[] ReadSavedKeyInputs(string credentialFile,CredentialBinding binding) {
+      return ReadProtectedCredential(credentialFile,binding.EnvironmentKey,SavedKeyInputs);
+    }
+    static Native.Input[] ReadProtectedCredential(string credentialFile,string environmentKey,Func<byte[],Native.Input[]> createInputs) {
+      if(credentialFile==null || !File.Exists(credentialFile) || new FileInfo(credentialFile).Length>MaximumFrame)
+        throw new BrokerError("CREDENTIAL_UNAVAILABLE","Configured local credential is unavailable.");
+      string prefix=environmentKey+"=";
+      string[] lines=File.ReadAllLines(credentialFile).Where(line=>line.StartsWith(prefix,StringComparison.Ordinal)).ToArray();
+      if(lines.Length!=1)throw new BrokerError("CREDENTIAL_INVALID","Expected one configured encrypted credential.");
+      string hex=lines[0].Substring(prefix.Length).Trim();
+      if(hex.Length<2 || hex.Length>8192 || hex.Length%2!=0 || !System.Text.RegularExpressions.Regex.IsMatch(hex,@"\A[0-9a-fA-F]+\z"))
+        throw new BrokerError("CREDENTIAL_INVALID","Configured encrypted credential format is invalid.");
+      byte[] encrypted=new byte[hex.Length/2];
+      for(int i=0;i<encrypted.Length;i++)encrypted[i]=Convert.ToByte(hex.Substring(i*2,2),16);
+      try{return createInputs(encrypted);}
+      catch(CryptographicException){throw new BrokerError("CREDENTIAL_UNAVAILABLE","Credential could not be decrypted for this Windows user.");}
+      finally{Array.Clear(encrypted,0,encrypted.Length);}
+    }
+    static Native.Input[] SavedKeyInputs(byte[] encrypted) {
+      byte[] plain=ProtectedData.Unprotect(encrypted,null,DataProtectionScope.CurrentUser);
+      char[] characters=null;
+      try {
+        if(plain.Length<2 || plain.Length>1024 || plain.Length%2!=0)
+          throw new BrokerError("CREDENTIAL_INVALID","Expected 1–512 UTF-16 code units in the saved key.");
+        try {characters=new UnicodeEncoding(false,false,true).GetChars(plain);}
+        catch(DecoderFallbackException){throw new BrokerError("CREDENTIAL_INVALID","The saved key contains invalid UTF-16.");}
+        if(characters.Any(char.IsControl))
+          throw new BrokerError("CREDENTIAL_INVALID","Control characters are unsupported in saved keys.");
+        var inputs=new Native.Input[characters.Length*2];
+        for(int i=0;i<characters.Length;i++) {
+          inputs[i*2]=Native.Keyboard(0,characters[i],4);
+          inputs[i*2+1]=Native.Keyboard(0,characters[i],6);
+        }
+        return inputs;
+      } finally {
+        Array.Clear(plain,0,plain.Length);
+        if(characters!=null)Array.Clear(characters,0,characters.Length);
+      }
+    }
     public static void ValidateText(string text) {
       if(text.Length<1 || text.Length>512 || text.Any(c=>char.IsControl(c)))
         throw new BrokerError("INVALID_TEXT","Use 1-512 printable characters; send control keys with the key command.");
@@ -151,6 +283,8 @@ namespace ElevatedInputBroker {
     [DllImport("user32.dll")] internal static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] internal static extern bool IsWindow(IntPtr hwnd);
     [DllImport("user32.dll")] internal static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    private static extern IntPtr SendMessageTimeout(IntPtr window,uint message,UIntPtr wparam,IntPtr lparam,uint flags,uint timeout,out UIntPtr result);
     [DllImport("user32.dll")] internal static extern uint GetWindowThreadProcessId(IntPtr hwnd,out uint pid);
     [DllImport("user32.dll")] internal static extern IntPtr GetAncestor(IntPtr hwnd,uint flags);
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] internal static extern int GetWindowText(IntPtr hwnd,StringBuilder text,int length);
@@ -213,17 +347,29 @@ namespace ElevatedInputBroker {
     public static Input Mouse(uint flags,uint data=0,int x=0,int y=0) {
       return new Input {type=0,data=new InputUnion {mouse=new MouseInput {dx=x,dy=y,mouseData=data,flags=flags}}};
     }
+    public static void RequirePasswordLength(IntPtr edit,int expectedLength) {
+      UIntPtr result;
+      // WM_GETTEXTLENGTH checks the count without reading the password contents.
+      if(SendMessageTimeout(edit,0x000e,UIntPtr.Zero,IntPtr.Zero,3,500,out result)==IntPtr.Zero)
+        throw new BrokerError("PASSWORD_LENGTH_UNVERIFIED","The password edit did not report its text length.");
+      if(result.ToUInt64()!=(ulong)expectedLength)
+        throw new BrokerError("PASSWORD_LENGTH_CHANGED","The password field must contain "+expectedLength+" characters before input.");
+    }
     public static void Send(Input[] inputs) {
       uint sent=SendInput((uint)inputs.Length,inputs,Marshal.SizeOf(typeof(Input)));
       if(sent!=inputs.Length) {
         // Release any keys/buttons that a partial submission might have left down.
-        var release=new List<Input>();
-        foreach(var input in inputs) {
-          if(input.type==1 && (input.data.keyboard.flags&2)==0)
-            release.Add(Keyboard(input.data.keyboard.vk,input.data.keyboard.scan,input.data.keyboard.flags|2));
-        }
-        release.Add(new Input {type=0,data=new InputUnion {mouse=new MouseInput {flags=4|0x10|0x40}}});
-        if(release.Count>0) SendInput((uint)release.Count,release.ToArray(),Marshal.SizeOf(typeof(Input)));
+        var release=new Input[sent+1];
+        try {
+          int count=0;
+          for(int i=0;i<sent;i++) {
+            var input=inputs[i];
+            if(input.type==1 && (input.data.keyboard.flags&2)==0)
+              release[count++]=Keyboard(input.data.keyboard.vk,input.data.keyboard.scan,input.data.keyboard.flags|2);
+          }
+          release[count++]=new Input {type=0,data=new InputUnion {mouse=new MouseInput {flags=4|0x10|0x40}}};
+          SendInput((uint)count,release,Marshal.SizeOf(typeof(Input)));
+        } finally {Array.Clear(release,0,release.Length);}
         throw new BrokerError("INPUT_PARTIAL","SendInput submitted "+sent+" of "+inputs.Length+" events. Outcome is unknown; observe before retrying.");
       }
     }
@@ -263,7 +409,7 @@ namespace ElevatedInputBroker {
   }
 
   internal sealed class BrokerForm : Form {
-    readonly string userSid,pipeName,token,root,statePath;
+    readonly string userSid,pipeName,token,root,statePath,credentialFile,credentialMapFile;
     readonly int sessionId,lifetime,observationSeconds;
     readonly Dictionary<int,Target> selectedApps=new Dictionary<int,Target>();
     readonly DateTime? expires;
@@ -285,6 +431,8 @@ namespace ElevatedInputBroker {
       root=System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"ElevatedInputBroker");
       statePath=System.IO.Path.Combine(root,"session-"+sessionId+".json");
       var config=Protocol.Json().Deserialize<Dictionary<string,object>>(File.ReadAllText(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"broker-settings.json")));
+      credentialFile=LocalConfigPath(config,"credentialFile");
+      credentialMapFile=LocalConfigPath(config,"credentialMapFile");
       lifetime=Protocol.Integer(config,"lifetimeMinutes"); observationSeconds=Protocol.Integer(config,"observationSeconds");
       if(observationSeconds<5 || observationSeconds>60) throw new Exception("Invalid observation bounds.");
       expires=Protocol.SessionExpiry(lifetime,DateTime.UtcNow);
@@ -469,7 +617,10 @@ namespace ElevatedInputBroker {
       }
       if(command=="observe")return Observe(target);
       bool pointer=command=="click" || command=="move" || command=="scroll" || command=="drag";
-      if(!pointer && command!="type_text" && command!="key" && command!="key_sequence")
+      bool pacedDigits=command=="type_saved_digits_paced";
+      bool savedDigits=pacedDigits || command=="type_saved_digits";
+      bool savedKey=command=="type_saved_key";
+      if(!pointer && !savedDigits && !savedKey && command!="type_text" && command!="key" && command!="key_sequence")
         throw new BrokerError("UNKNOWN_COMMAND","Unsupported command.");
       if(paused)throw new BrokerError("PAUSED","Resume input with the broker's own button.");
       Observation previous=observation;observation=null;
@@ -477,6 +628,7 @@ namespace ElevatedInputBroker {
       if(previous.Expires<DateTime.UtcNow || previous.Target.Handle!=target.Handle || previous.Target.Pid!=target.Pid || previous.Target.Created!=target.Created || previous.Target.Bounds!=target.Bounds)
         throw new BrokerError("STALE_OBSERVATION","The target changed or observation expired. Observe again.");
       RequireForeground(target);Native.RequireReleasedInputs();
+      if(savedKey || savedDigits)return SendCredential(command,request,previous,target,savedKey,pacedDigits);
       if(pointer) {
         Native.Input[] inputs=PointerInputs(target,command,request);
         RequireForeground(target);Native.Send(inputs);
@@ -530,6 +682,66 @@ namespace ElevatedInputBroker {
       }
       Log(command+" submitted to PID "+target.Pid+"; verify the result.");
       return new {submitted=true,target=target.Describe(),verificationRequired=true};
+    }
+    object SendCredential(string command,Dictionary<string,object> request,Observation previous,Target target,bool savedKey,bool pacedDigits) {
+      if(!string.Equals(previous.Target.Title,target.Title,StringComparison.Ordinal))
+        throw new BrokerError("STALE_OBSERVATION","The window title changed. Observe again.");
+      var binding=Protocol.ReadCredentialBinding(credentialMapFile,Protocol.String(request,"credential"));
+      IntPtr focus=RequireCredentialControl(target,binding);
+      string focusText=focus.ToInt64().ToString("x");
+      if(previous.FocusedWindow!=focusText || Protocol.String(request,"focusedWindow")!=focusText)
+        throw new BrokerError("FOCUS_CHANGED","Observe the intended password field again.");
+      int offset=savedKey?0:Protocol.Integer(request,"offset");
+      int count=savedKey?0:Protocol.Integer(request,"count");
+      int interval=pacedDigits?Protocol.CredentialInterval(Protocol.Integer(request,"intervalMs")):0;
+      Native.RequirePasswordLength(focus,offset);
+      Native.Input[] inputs=savedKey?Protocol.ReadSavedKeyInputs(credentialFile,binding):
+        Protocol.ReadCredentialInputs(credentialFile,binding,offset,count);
+      try {
+        if(pacedDigits) {
+          long[] intervals=SendPacedCredential(target,binding,focus,inputs,offset,interval);
+          Log("Paced digit input submitted to PID "+target.Pid+"; verify the result.");
+          return new {submitted=true,submittedDigits=count,intervalsMs=intervals,target=target.Describe(),verificationRequired=true};
+        }
+        Native.RequirePasswordLength(focus,offset);
+        RequireCredentialFocus(target,binding,focus);
+        Native.RequireReleasedInputs();
+        Native.Send(inputs);
+      } finally {Array.Clear(inputs,0,inputs.Length);}
+      Log(command+" submitted to PID "+target.Pid+"; verify the result.");
+      return new {submitted=true,target=target.Describe(),verificationRequired=true};
+    }
+    long[] SendPacedCredential(Target target,CredentialBinding binding,IntPtr focus,Native.Input[] inputs,int offset,int interval) {
+      int digitCount=inputs.Length/2;
+      var intervals=new long[digitCount-1];
+      var digitInputs=new Native.Input[2];
+      var clock=Stopwatch.StartNew();
+      long previous=0;
+      int submitted=0;
+      try {
+        for(int digit=0;digit<digitCount;digit++) {
+          if(digit>0) {
+            long remaining;
+            while((remaining=previous+interval-clock.ElapsedMilliseconds)>0) {
+              if(remaining>12)Thread.Sleep((int)remaining-10);
+              else Thread.SpinWait(24);
+            }
+          }
+          Native.RequirePasswordLength(focus,offset+digit);
+          RequireCredentialFocus(target,binding,focus);
+          Native.RequireReleasedInputs();
+          digitInputs[0]=inputs[2*digit];
+          digitInputs[1]=inputs[2*digit+1];
+          long now=clock.ElapsedMilliseconds;
+          Native.Send(digitInputs);
+          if(digit>0)intervals[digit-1]=now-previous;
+          previous=now;
+          submitted++;
+        }
+        return intervals;
+      } catch(BrokerError error) {
+        throw new BrokerError(error.Code,"Paced input stopped after "+submitted+" completed key submissions: "+error.Message);
+      } finally {Array.Clear(digitInputs,0,digitInputs.Length);}
     }
     Native.Input[] PointerInputs(Target target,string command,Dictionary<string,object> request) {
       int x=Protocol.Integer(request,"x"),y=Protocol.Integer(request,"y");
@@ -609,16 +821,56 @@ namespace ElevatedInputBroker {
       Native.RequireDesktop();
       if(Native.GetForegroundWindow()!=target.Handle || Native.IsIconic(target.Handle))throw new BrokerError("FOREGROUND_CHANGED","Target must remain the foreground window. Observe again.");
     }
-    static IntPtr RequireFocusedControl(Target target) {
+    static IntPtr RequireFocusedControl(Target target,bool requirePassword=false) {
       uint pid;uint thread=Native.GetWindowThreadProcessId(target.Handle,out pid);
       var info=new Native.GuiThreadInfo {size=Marshal.SizeOf(typeof(Native.GuiThreadInfo))};
       if(!Native.GetGUIThreadInfo(thread,out info) || info.focus==IntPtr.Zero || Native.GetAncestor(info.focus,2)!=target.Handle)
         throw new BrokerError("FOCUS_UNVERIFIED","Click the intended control, observe its focus, then type.");
       var className=new StringBuilder(256);Native.GetClassName(info.focus,className,256);
       bool passwordEdit=className.ToString().IndexOf("EDIT",StringComparison.OrdinalIgnoreCase)>=0 && (Native.GetWindowLong(info.focus,-16)&0x20)!=0;
-      if(passwordEdit)
+      if(passwordEdit && !requirePassword)
         throw new BrokerError("PASSWORD_FIELD","Enter passwords manually in the target app.");
+      if(requirePassword && !passwordEdit)
+        throw new BrokerError("PASSWORD_FIELD_REQUIRED","Focus the password field in the selected window.");
       return info.focus;
+    }
+    static string LocalConfigPath(Dictionary<string,object> config,string key) {
+      object setting;
+      if(!config.TryGetValue(key,out setting) || !(setting is string))return null;
+      return System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory,(string)setting));
+    }
+    static IntPtr RequireCredentialControl(Target target,CredentialBinding binding) {
+      binding.RequireWindow(target);
+      IntPtr focus=RequireFocusedControl(target,true);
+      uint pid;
+      Native.GetWindowThreadProcessId(focus,out pid);
+      if(pid!=(uint)target.Pid)
+        throw new BrokerError("FOCUS_UNVERIFIED","The password field must belong to the selected process.");
+      if(binding.AncestorClass!=null && !MatchesCredentialAncestor(target,binding,focus))
+        throw new BrokerError("CREDENTIAL_TARGET_DENIED","The password field is outside the registered child window.");
+      return focus;
+    }
+    void RequireCredentialFocus(Target target,CredentialBinding binding,IntPtr focus) {
+      RequireForeground(target);
+      Target current=ReadTarget(target.Handle);
+      if(!SameProcess(target,current) || RequireCredentialControl(current,binding)!=focus)
+        throw new BrokerError("FOCUS_CHANGED","Password field focus changed.");
+    }
+    static bool MatchesCredentialAncestor(Target target,CredentialBinding binding,IntPtr focus) {
+      const uint getParent=1;
+      var className=new StringBuilder(256);
+      var title=new StringBuilder(512);
+      IntPtr parent=Native.GetAncestor(focus,getParent);
+      for(int depth=0;depth<32 && parent!=IntPtr.Zero && parent!=target.Handle;depth++,parent=Native.GetAncestor(parent,getParent)) {
+        uint pid;
+        Native.GetWindowThreadProcessId(parent,out pid);
+        if(pid!=(uint)target.Pid)return false;
+        className.Clear();title.Clear();
+        Native.GetClassName(parent,className,className.Capacity);
+        Native.GetWindowText(parent,title,title.Capacity);
+        if(binding.MatchesAncestor(className.ToString(),title.ToString()))return true;
+      }
+      return false;
     }
     static IntPtr ParseHandle(string text) {
       long value;

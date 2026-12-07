@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
   [Parameter(Mandatory=$true)]
-  [ValidateSet('status','windows','focus','observe','click','move','scroll','drag','type_text','key','key_sequence','pause','shutdown','open_test_window','test_state')]
+  [ValidateSet('status','windows','focus','observe','click','move','scroll','drag','type_text','type_saved_key','type_saved_digits','type_saved_digits_paced','key','key_sequence','pause','shutdown','open_test_window','test_state')]
   [string]$Command,
   [string]$Hwnd,
   [string]$Observation,
@@ -12,21 +12,25 @@ param(
   [int]$Steps,
   [ValidateSet('vertical','horizontal')][string]$Axis,
   [ValidateSet('left','right','middle')][string]$Button,
-  [ValidateRange(1,2)][int]$Count,
+  [ValidateRange(1,4)][int]$Count,
+  [ValidateRange(0,3)][int]$Offset,
   [ValidateRange(50,1500)][int]$IntervalMs,
   [string]$Text,
   [string]$Key,
-  [string[]]$Keys
+  [string[]]$Keys,
+  [Alias('KeyName')][string]$Credential,
+  [string]$FocusedWindow
 )
 $ErrorActionPreference='Stop'
 Import-Module (Join-Path $PSScriptRoot 'BrokerClient.psm1')
 $request=@{command=$Command}
-foreach($name in @('Hwnd','Observation','X','Y','ToX','ToY','Steps','Axis','Button','Count','IntervalMs','Text','Key','Keys')){
+foreach($name in @('Hwnd','Observation','X','Y','ToX','ToY','Steps','Axis','Button','Count','Offset','IntervalMs','Text','Key','Keys','Credential','FocusedWindow')){
   if($PSBoundParameters.ContainsKey($name)){
     $wireName=switch($name){
       'ToX' {'toX'}
       'ToY' {'toY'}
       'IntervalMs' {'intervalMs'}
+      'FocusedWindow' {'focusedWindow'}
       default {$name.ToLowerInvariant()}
     }
     $request[$wireName]=$PSBoundParameters[$name]

@@ -39,12 +39,48 @@ Take a fresh observation before each input command. After input, inspect the app
 | `drag` | `-X`, `-Y`, `-ToX`, `-ToY`, optional `-Button` |
 | `scroll` | `-X`, `-Y`, `-Steps` from -12 to 12 excluding zero, optional `-Axis vertical\|horizontal` |
 | `type_text` | `-Text`, up to 512 characters |
+| `type_saved_key` | `-KeyName` and `-FocusedWindow` from a fresh observation |
 | `key` | `-Key`, such as `Ctrl+A`, `Enter`, or `F2` |
 | `key_sequence` | `-Keys`, such as `@('Ctrl+A','Backspace')`, up to 12 chords while focus stays on one control, plus optional `-IntervalMs` |
 
 Pass `-IntervalMs 100` to send the chords about 100 ms apart. The default is 80 ms. The interval can be 50–1,500 ms, with at most 4,500 ms of total delay per sequence. Each sequence uses one observation and reports the measured gaps in `intervalsMs`.
 
 Positive scroll steps move up or right. Use `focus` with `-Hwnd` to request foreground activation. If Windows denies it, select the window directly.
+
+### Saved keys
+
+Copy `broker-settings.json` to the Git-ignored `broker-settings.local.json` and add `credentialMapFile` and `credentialFile`. Set `credentialMapFile` to a local JSON file and `credentialFile` to the local `.env` file holding Windows user DPAPI ciphertext. Relative paths resolve from `bin`. Build and restart the broker to apply startup settings. The broker reads the current mapping on each request.
+
+Map each alias to the environment key holding its encrypted value. In this example the full key is stored on the line `MY_APP_KEY=<hex DPAPI ciphertext>`. The DPAPI payload must be UTF-16LE, with up to 512 code units and no control characters.
+
+```json
+{
+  "example-key": "MY_APP_KEY",
+  "example-pin": "MY_APP_PIN"
+}
+```
+
+Existing object entries continue to enforce their configured window restrictions.
+
+Use **Add an app** to approve the running app. Choose the target window from `windows` and use its `hwnd` as `$target`. Focus its empty Windows password field and take a fresh observation. The command fills the field without submitting the form.
+
+```powershell
+$frame = .\Invoke-Broker.ps1 -Command observe -Hwnd $target | ConvertFrom-Json
+.\Invoke-Broker.ps1 -Command type_saved_key -KeyName 'example-key' -Hwnd $frame.target.hwnd `
+    -Observation $frame.observation -FocusedWindow $frame.focusedWindow
+```
+
+### Saved four-digit values
+
+The `type_saved_digits` and `type_saved_digits_paced` commands use the same key mapping and send top-row number keys for a stored four-digit value. Focus the password field in the chosen window and take a fresh observation.
+
+```powershell
+.\Invoke-Broker.ps1 -Command type_saved_digits_paced -Hwnd $frame.target.hwnd `
+    -Observation $frame.observation -FocusedWindow $frame.focusedWindow `
+    -KeyName 'example-pin' -Offset 0 -Count 4 -IntervalMs 100
+```
+
+Use `type_saved_digits` with the same parameters except `-IntervalMs` to send the selected digits together. `-Offset` must match the current length of the password field.
 
 ## Runtime
 
