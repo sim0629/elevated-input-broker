@@ -1,0 +1,34 @@
+tests/ProtocolTests.cs
+  s_70fd797ac2820a::t_efa7a196bc9a3a 231
+  s_70fd797ac2820a::t_62fac9e68d3516 129-140
+README.md
+  s_70fd797ac2820a::t_5274656cb0f2e2 85-98
+  s_f0c59f6662a124::t_026df36bf2ffb3 77
+src/Broker.cs
+  s_70fd797ac2820a::t_62fac9e68d3516 21-22,44,134-140,864-865,873-874,883,907,1031,1037,1040-1041,1047,1050,1074,1093,1097-1102
+  s_70fd797ac2820a::t_efa7a196bc9a3a 407-419
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "0d98f1e3f465b64d313ebf16850090f48683ad82",
+  "prompts": {},
+  "sessions": {
+    "s_70fd797ac2820a": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a24fcc-c8cc-7643-a362-3e61d0bd36ab",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "sim0629 <1014342+sim0629@users.noreply.github.com>"
+    },
+    "s_f0c59f6662a124": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a23c11-c9f4-7e43-90ac-7c55a1ccfa8a",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "sim0629 <1014342+sim0629@users.noreply.github.com>"
+    }
+  }
+}
