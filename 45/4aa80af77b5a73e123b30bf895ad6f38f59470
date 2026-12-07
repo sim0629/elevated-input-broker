@@ -1,0 +1,16 @@
+src/Broker.cs
+  h_3beb5468814a07 21-22,730-733,739-742
+tests/Test-RuntimeGuards.ps1
+  h_3beb5468814a07 79-83
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "454aa80af77b5a73e123b30bf895ad6f38f59470",
+  "prompts": {},
+  "humans": {
+    "h_3beb5468814a07": {
+      "author": "sim0629 <1014342+sim0629@users.noreply.github.com>"
+    }
+  }
+}
