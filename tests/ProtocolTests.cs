@@ -126,6 +126,18 @@ internal static class ProtocolTests {
       Check(simpleDigits.Length==8 && simpleDigits[0].data.keyboard.vk=='0' && simpleDigits[6].data.keyboard.vk=='8',
         "Digit entry resolves a plain alias to its own stored value");
       Array.Clear(simpleDigits,0,simpleDigits.Length);
+      File.WriteAllText(mappingFile,"{\"example-pin\":{\"environmentKey\":\"FIXTURE_PIN\",\"digitScope\":\"rememberedApps\"}}");
+      var rememberedPin=Protocol.ReadCredentialBinding(mappingFile,"example-pin");
+      Check(rememberedPin.RememberedAppDigits && !simplePin.RememberedAppDigits,"The remembered-app digit scope is explicit");
+      rememberedPin.RequireWindow(new Target {Path=@"C:\App1\App.exe",Title="First window"});
+      rememberedPin.RequireWindow(new Target {Path=@"C:\App2\App.exe",Title="Second window"});
+      var rememberedDigits=Protocol.ReadCredentialInputs(credentialFile,rememberedPin,1,2);
+      Check(rememberedDigits.Length==4 && rememberedDigits[0].data.keyboard.vk=='1',"Remembered-app scope retains digit slicing");
+      Array.Clear(rememberedDigits,0,rememberedDigits.Length);
+      File.WriteAllText(mappingFile,"{\"example-pin\":{\"environmentKey\":\"FIXTURE_PIN\",\"digitScope\":\"allApps\"}}");
+      Reject(()=>Protocol.ReadCredentialBinding(mappingFile,"example-pin"),"CREDENTIAL_INVALID");
+      File.WriteAllText(mappingFile,"{\"example-pin\":{\"environmentKey\":\"FIXTURE_PIN\",\"digitScope\":\"rememberedApps\",\"windowTitle\":\"Example\"}}");
+      Reject(()=>Protocol.ReadCredentialBinding(mappingFile,"example-pin"),"CREDENTIAL_INVALID");
       File.WriteAllText(mappingFile,"{");
       Reject(()=>Protocol.ReadCredentialBinding(mappingFile,"example"),"CREDENTIAL_INVALID");
 
@@ -216,6 +228,7 @@ internal static class ProtocolTests {
     Reject(()=>Protocol.CredentialInputs(wideDigits),"CREDENTIAL_INVALID");
     using(var edit=new System.Windows.Forms.TextBox()) {
       Check(!Native.HasPasswordMask(edit.Handle),"An unmasked edit does not accept a saved credential");
+      Check(!Native.IsProtectedInput(edit.Handle),"An ordinary text box must not accept stored credentials");
       edit.PasswordChar='*';
       Check(Native.HasPasswordMask(edit.Handle),"A masked edit reports its password character");
     }

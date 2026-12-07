@@ -74,7 +74,7 @@ $frame = .\Invoke-Broker.ps1 -Command observe -Hwnd $target | ConvertFrom-Json
 
 ### Saved four-digit values
 
-The `type_saved_digits` and `type_saved_digits_paced` commands use the same key mapping and send top-row number keys for a stored four-digit value. Focus the password field in the chosen window and take a fresh observation.
+The `type_saved_digits` and `type_saved_digits_paced` commands use the same key mapping and send top-row number keys for a stored four-digit value. Focus the password field in the chosen window and take a fresh observation. For an unbound alias, Windows must report either a password masking character or the UI Automation password property. This check applies across approved apps and does not depend on a screen number.
 
 ```powershell
 .\Invoke-Broker.ps1 -Command type_saved_digits_paced -Hwnd $frame.target.hwnd `
@@ -82,7 +82,20 @@ The `type_saved_digits` and `type_saved_digits_paced` commands use the same key 
     -KeyName 'example-pin' -Offset 0 -Count 4 -IntervalMs 100
 ```
 
-Use `type_saved_digits` with the same parameters except `-IntervalMs` to send the selected digits together. `-Offset` must match the current length of the password field.
+Use `type_saved_digits` with the same parameters except `-IntervalMs` to send the selected digits together. For password-field bindings, `-Offset` must match the current length of the password field.
+
+To use a four-digit alias from any window in an app approved with **Remember this executable**, set `digitScope` to `rememberedApps` on that alias.
+
+```json
+{
+  "example-pin": {
+    "environmentKey": "MY_APP_PIN",
+    "digitScope": "rememberedApps"
+  }
+}
+```
+
+This scope applies to `type_saved_digits` and `type_saved_digits_paced`. The broker sends the requested digit range directly to the focused control after verifying the current observation, process, foreground window, focus, and saved executable approval. Check the intended field before running the command. The broker leaves field selection and the starting offset to the caller in this mode.
 
 For an application that masks numeric passwords in its own control, bind the alias to the executable, exact window title, and the specific control on that screen. The broker uses this identity to validate the field before sending saved digits.
 

@@ -18,8 +18,8 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
 
-[assembly: System.Reflection.AssemblyVersion("1.5.2.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.5.2.0")]
+[assembly: System.Reflection.AssemblyVersion("1.5.4.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.5.4.0")]
 
 namespace ElevatedInputBroker {
   internal sealed class BrokerError : Exception {
@@ -41,6 +41,7 @@ namespace ElevatedInputBroker {
     public string EnvironmentKey,ExecutablePath,WindowTitle,AncestorClass;
     public string[] AncestorTitlePrefixes;
     public CredentialControl PasswordControl;
+    public bool RememberedAppDigits;
 
     public void RequireWindow(Target target) {
       if(ExecutablePath!=null && (!string.Equals(ExecutablePath,target.Path,StringComparison.OrdinalIgnoreCase) ||
@@ -129,6 +130,13 @@ namespace ElevatedInputBroker {
         throw new BrokerError("CREDENTIAL_INVALID","Expected an environment key for the configured credential.");
       var binding=new CredentialBinding {EnvironmentKey=environmentKey};
       if(entry==null)return binding;
+
+      if(entry.ContainsKey("digitScope")) {
+        if(CredentialSetting(entry,"digitScope")!="rememberedApps" || entry.Count!=2)
+          throw new BrokerError("CREDENTIAL_INVALID","Use digitScope 'rememberedApps' with environmentKey as the only other setting.");
+        binding.RememberedAppDigits=true;
+        return binding;
+      }
 
       binding.ExecutablePath=CredentialSetting(entry,"executablePath");
       binding.WindowTitle=CredentialSetting(entry,"windowTitle");
@@ -395,6 +403,19 @@ namespace ElevatedInputBroker {
       // EM_GETPASSWORDCHAR returns the masking character, never the field contents.
       return SendMessageTimeout(edit,0x00d2,UIntPtr.Zero,IntPtr.Zero,3,500,out result)!=IntPtr.Zero &&
         result!=UIntPtr.Zero;
+    }
+    public static bool IsProtectedInput(IntPtr control) {
+      if(HasPasswordMask(control))return true;
+      try {
+        var element=System.Windows.Automation.AutomationElement.FromHandle(control);
+        return element!=null && element.Current.IsPassword;
+      } catch(System.Windows.Automation.ElementNotAvailableException) {
+        return false;
+      } catch(InvalidOperationException) {
+        return false;
+      } catch(COMException) {
+        return false;
+      }
     }
     public static void RequirePasswordLength(IntPtr edit,int expectedLength) {
       UIntPtr result;
@@ -840,8 +861,8 @@ namespace ElevatedInputBroker {
       if(!string.Equals(previous.Target.Title,target.Title,StringComparison.Ordinal))
         throw new BrokerError("STALE_OBSERVATION","The window title changed. Observe again.");
       var binding=Protocol.ReadCredentialBinding(credentialMapFile,Protocol.String(request,"credential"));
-      if(savedKey && binding.PasswordControl!=null)
-        throw new BrokerError("CREDENTIAL_TARGET_DENIED","Registered password controls support saved digit input.");
+      if(savedKey && (binding.PasswordControl!=null || binding.RememberedAppDigits))
+        throw new BrokerError("CREDENTIAL_TARGET_DENIED","This credential binding supports saved digit input.");
       IntPtr focus=RequireCredentialControl(target,binding);
       string focusText=focus.ToInt64().ToString("x");
       if(previous.FocusedWindow!=focusText || Protocol.String(request,"focusedWindow")!=focusText)
@@ -849,7 +870,8 @@ namespace ElevatedInputBroker {
       int offset=savedKey?0:Protocol.Integer(request,"offset");
       int count=savedKey?0:Protocol.Integer(request,"count");
       int interval=pacedDigits?Protocol.CredentialInterval(Protocol.Integer(request,"intervalMs")):0;
-      Native.RequirePasswordLength(focus,offset);
+      if(binding.RememberedAppDigits)RequireCredentialFocus(target,binding,focus);
+      else Native.RequirePasswordLength(focus,offset);
       Native.Input[] inputs=savedKey?Protocol.ReadSavedKeyInputs(credentialFile,binding):
         Protocol.ReadCredentialInputs(credentialFile,binding,offset,count);
       try {
@@ -858,7 +880,7 @@ namespace ElevatedInputBroker {
           Log("Paced digit input submitted to PID "+target.Pid+"; verify the result.");
           return new {submitted=true,submittedDigits=count,intervalsMs=intervals,target=target.Describe(),verificationRequired=true};
         }
-        Native.RequirePasswordLength(focus,offset);
+        if(!binding.RememberedAppDigits)Native.RequirePasswordLength(focus,offset);
         RequireCredentialFocus(target,binding,focus);
         Native.RequireReleasedInputs();
         Native.Send(inputs);
@@ -882,7 +904,7 @@ namespace ElevatedInputBroker {
               else Thread.SpinWait(24);
             }
           }
-          Native.RequirePasswordLength(focus,offset+digit);
+          if(!binding.RememberedAppDigits)Native.RequirePasswordLength(focus,offset+digit);
           RequireCredentialFocus(target,binding,focus);
           Native.RequireReleasedInputs();
           digitInputs[0]=inputs[2*digit];
@@ -1006,25 +1028,26 @@ namespace ElevatedInputBroker {
       Native.GetWindowThreadProcessId(focus,out pid);
       if(pid!=(uint)target.Pid)
         throw new BrokerError("FOCUS_UNVERIFIED","The password field must belong to the selected process.");
+      if(binding.RememberedAppDigits)return focus;
       if(binding.AncestorClass!=null && !MatchesCredentialAncestor(target,focus,binding.MatchesAncestor))
         throw new BrokerError("CREDENTIAL_TARGET_DENIED","The password field is outside the registered child window.");
-      string className=ControlClass(focus);
       var registered=binding.PasswordControl;
       if(registered!=null) {
         IntPtr parent=Native.GetAncestor(focus,1);
-        if(parent==IntPtr.Zero || !registered.Matches(className,Native.GetDlgCtrlID(focus),Native.GetDlgCtrlID(parent)) ||
+        if(parent==IntPtr.Zero || !registered.Matches(ControlClass(focus),Native.GetDlgCtrlID(focus),Native.GetDlgCtrlID(parent)) ||
            !MatchesCredentialAncestor(target,focus,(ancestorClass,title)=>string.Equals(registered.AncestorTitle,title,StringComparison.Ordinal)))
           throw new BrokerError("CREDENTIAL_TARGET_DENIED","Focus the registered password control on its approved screen.");
-      } else if(className.IndexOf("EDIT",StringComparison.OrdinalIgnoreCase)<0 || !Native.HasPasswordMask(focus)) {
-        throw new BrokerError("PASSWORD_FIELD_REQUIRED","Focus a masked edit control in the selected window.");
+      } else if(!Native.IsProtectedInput(focus)) {
+        throw new BrokerError("PASSWORD_FIELD_REQUIRED","Focus a protected password control in the selected window.");
       }
       return focus;
     }
     void RequireCredentialFocus(Target target,CredentialBinding binding,IntPtr focus) {
       RequireForeground(target);
-      Target current=ReadTarget(target.Handle);
+      Target current=ReadTarget(target.Handle,requireRemembered:binding.RememberedAppDigits);
       if(!SameProcess(target,current) || RequireCredentialControl(current,binding)!=focus)
         throw new BrokerError("FOCUS_CHANGED","Password field focus changed.");
+      RequireForeground(current);
     }
     static bool MatchesCredentialAncestor(Target target,IntPtr focus,Func<string,string,bool> matches) {
       const uint getParent=1;
@@ -1048,7 +1071,7 @@ namespace ElevatedInputBroker {
         throw new BrokerError("INVALID_TARGET","Invalid window handle.");
       return new IntPtr(value);
     }
-    Target ReadTarget(IntPtr hwnd,bool requireAllowed=true,bool requireSameUser=false) {
+    Target ReadTarget(IntPtr hwnd,bool requireAllowed=true,bool requireSameUser=false,bool requireRemembered=false) {
       if(!Native.IsWindow(hwnd) || Native.GetAncestor(hwnd,2)!=hwnd)throw new BrokerError("INVALID_TARGET","Select a current top-level window returned by windows.");
       uint pid;Native.GetWindowThreadProcessId(hwnd,out pid);
       uint targetSession;
@@ -1067,12 +1090,16 @@ namespace ElevatedInputBroker {
         target.Created=birth.ToString(System.Globalization.CultureInfo.InvariantCulture);
         if(requireSameUser && !Native.ProcessBelongsToUser(process,userSid))
           throw new BrokerError("TARGET_DENIED","Only an executable running under your Windows account can be remembered.");
-        if(requireAllowed) {
+        if(requireAllowed || requireRemembered) {
           bool ownTest=brokerProcess && test!=null && !test.IsDisposed && test.Handle==hwnd;
           Target selected;
           bool picked=selectedApps.TryGetValue(target.Pid,out selected) && SameProcess(selected,target);
-          if(!ownTest && !picked && (brokerProcess || !rememberedApps.Matches(target.Path) || !Native.ProcessBelongsToUser(process,userSid)))
-            throw new BrokerError("TARGET_DENIED","Allow the app in the broker first. An executable update requires a new approval.");
+          if((requireRemembered || (!ownTest && !picked)) &&
+             (brokerProcess || !rememberedApps.Matches(target.Path) || !Native.ProcessBelongsToUser(process,userSid))) {
+            string message=requireRemembered?"Remember this executable in the broker before using this saved digit scope.":
+              "Allow the app in the broker first. An executable update requires a new approval.";
+            throw new BrokerError("TARGET_DENIED",message);
+          }
         }
       } finally {Native.CloseHandle(process);}
       var title=new StringBuilder(512);Native.GetWindowText(hwnd,title,512);
