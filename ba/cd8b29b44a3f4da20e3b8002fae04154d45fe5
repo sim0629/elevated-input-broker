@@ -1,0 +1,19 @@
+README.md
+  s_f0c59f6662a124::t_8074897ef33488 122-123
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "bacd8b29b44a3f4da20e3b8002fae04154d45fe5",
+  "prompts": {},
+  "sessions": {
+    "s_f0c59f6662a124": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a23c11-c9f4-7e43-90ac-7c55a1ccfa8a",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "sim0629 <1014342+sim0629@users.noreply.github.com>"
+    }
+  }
+}
