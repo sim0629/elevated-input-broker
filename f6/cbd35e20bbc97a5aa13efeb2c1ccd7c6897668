@@ -1,0 +1,23 @@
+tests/ProtocolTests.cs
+  s_44e7cd23181a7e::t_b2f4d7880c8d10 124,178-194
+README.md
+  s_44e7cd23181a7e::t_64fb5fc49649b3 87-104
+src/Broker.cs
+  s_44e7cd23181a7e::t_1f352daafbaf2d 21-22,30-39,43,152-165,168-173,340,843-844,979,986-996,1004,1009,1011-1020,1029,1041
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "f6cbd35e20bbc97a5aa13efeb2c1ccd7c6897668",
+  "prompts": {},
+  "sessions": {
+    "s_44e7cd23181a7e": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a24ec3-7125-7c10-b220-1c0a484bd855",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "sim0629 <1014342+sim0629@users.noreply.github.com>"
+    }
+  }
+}
