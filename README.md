@@ -11,7 +11,9 @@ Run these commands from the repository root on 64-bit Windows with the .NET Fram
 .\Start-Broker.ps1
 ```
 
-Approve the Windows UAC prompt and wait for **READY**. Open the target app, then use **Add an app** in the broker to select it. The selection lasts until that process exits or you remove it from the broker. Select **Open test window** to try the client with a built-in text box and click counter.
+Approve the Windows UAC prompt and wait for **READY**. Open the target app, then use **Add an app** in the broker to select it. By default, approval lasts until that process or the broker exits. Select **Open test window** to try the client with a built-in text box and click counter.
+
+To keep the approval for future launches, check **Remember this executable** before clicking **Allow app**. The broker saves the full executable path and SHA-256 fingerprint for the current Windows account in the administrator-protected machine registry. A new process in the same Windows account and interactive session is eligible when both the path and fingerprint match. Approve the app again after it moves or its executable changes. Use **Saved apps** to revoke an approval, or **Clear session** to clear temporary approvals.
 
 The broker runs until you exit by default. **Pause input** or **Ctrl+Alt+Pause** pauses input. Resume from the broker window.
 
@@ -62,7 +64,7 @@ Map each alias to the environment key holding its encrypted value. In this examp
 
 Existing object entries continue to enforce their configured window restrictions.
 
-Use **Add an app** to approve the running app. Choose the target window from `windows` and use its `hwnd` as `$target`. Focus its empty password field and take a fresh observation. The broker checks that the focused Edit control reports a masking character. The command fills the field without submitting the form.
+Choose a window of an approved app from `windows` and use its `hwnd` as `$target`. Focus its empty password field and take a fresh observation. The broker checks that the focused Edit control reports a masking character. The command fills the field without submitting the form.
 
 ```powershell
 $frame = .\Invoke-Broker.ps1 -Command observe -Hwnd $target | ConvertFrom-Json

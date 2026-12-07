@@ -1,8 +1,10 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using ElevatedInputBroker;
+using Microsoft.Win32;
 internal static class ProtocolTests {
   static int checks;
   static void Check(bool condition,string message){checks++;if(!condition)throw new Exception(message);}
@@ -11,7 +13,38 @@ internal static class ProtocolTests {
     return BitConverter.ToString(System.Security.Cryptography.ProtectedData.Protect(
       bytes,null,System.Security.Cryptography.DataProtectionScope.CurrentUser)).Replace("-","");
   }
+  static void TestRememberedApps() {
+    string name="ElevatedInputBrokerTests-"+Guid.NewGuid().ToString("N");
+    string registryPath=@"Software\"+name;
+    string directory=Path.Combine(Path.GetTempPath(),name);
+    Directory.CreateDirectory(directory);
+    string approvedPath=Path.Combine(directory,"approved.exe");
+    string otherPath=Path.Combine(directory,"other.exe");
+    try {
+      File.WriteAllText(approvedPath,"original executable");
+      File.Copy(approvedPath,otherPath);
+      var approvals=new RememberedApps(Registry.CurrentUser,registryPath);
+      Check(!approvals.Matches(approvedPath),"An executable requires an explicit approval");
+      approvals.Add(approvedPath);
+      var reopened=new RememberedApps(Registry.CurrentUser,registryPath);
+      Check(reopened.Paths().SequenceEqual(new[]{approvedPath}),"The approval persists across store instances");
+      Check(reopened.Matches(approvedPath),"The approved path and fingerprint match");
+      Check(!reopened.Matches(otherPath),"The same bytes at another path are not approved");
+      File.WriteAllText(approvedPath,"new executable version");
+      Check(!reopened.Matches(approvedPath),"Changed executable bytes require a new approval");
+      reopened.Add(approvedPath);
+      Check(approvals.Matches(approvedPath),"Re-approval records the new fingerprint");
+      reopened.Remove(approvedPath);
+      Check(!approvals.Matches(approvedPath) && approvals.Paths().Length==0,"Revocation applies to every store instance");
+    } finally {
+      Registry.CurrentUser.DeleteSubKeyTree(registryPath,false);
+      File.Delete(approvedPath);
+      File.Delete(otherPath);
+      Directory.Delete(directory);
+    }
+  }
   static void Main() {
+    TestRememberedApps();
     Check(Protocol.AppVersion==typeof(Protocol).Assembly.GetName().Version.ToString(3),"Reported app version follows the binary version");
     Check(Protocol.TokenEquals("abc","abc"),"Matching token");
     Check(!Protocol.TokenEquals("abc","abd"),"Different token");

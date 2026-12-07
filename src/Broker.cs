@@ -15,10 +15,11 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
+using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
 
-[assembly: System.Reflection.AssemblyVersion("1.4.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.4.1.0")]
+[assembly: System.Reflection.AssemblyVersion("1.5.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.5.1.0")]
 
 namespace ElevatedInputBroker {
   internal sealed class BrokerError : Exception {
@@ -305,6 +306,16 @@ namespace ElevatedInputBroker {
     [DllImport("user32.dll",CharSet=CharSet.Unicode,SetLastError=true)] internal static extern bool GetUserObjectInformation(IntPtr handle,int index,StringBuilder result,int length,out int required);
     [DllImport("user32.dll")] internal static extern bool CloseDesktop(IntPtr handle);
     [DllImport("kernel32.dll",SetLastError=true)] internal static extern IntPtr OpenProcess(uint access,bool inherit,int pid);
+    [DllImport("advapi32.dll",SetLastError=true)] static extern bool OpenProcessToken(IntPtr process,uint access,out IntPtr token);
+    internal static bool ProcessBelongsToUser(IntPtr process,string sid) {
+      const uint tokenQuery=0x0008;
+      IntPtr token;
+      if(!OpenProcessToken(process,tokenQuery,out token))return false;
+      try {
+        using(var identity=new WindowsIdentity(token))
+          return identity.User!=null && string.Equals(identity.User.Value,sid,StringComparison.Ordinal);
+      } finally {CloseHandle(token);}
+    }
     [DllImport("kernel32.dll",SetLastError=true)] internal static extern bool ProcessIdToSessionId(uint pid,out uint sessionId);
     [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] internal static extern bool QueryFullProcessImageName(IntPtr process,uint flags,StringBuilder path,ref uint length);
     [DllImport("kernel32.dll",SetLastError=true)] internal static extern bool GetProcessTimes(IntPtr process,out long created,out long exited,out long kernel,out long user);
@@ -381,6 +392,56 @@ namespace ElevatedInputBroker {
     }
   }
 
+  internal sealed class RememberedApps {
+    readonly RegistryKey registry;
+    readonly string registryPath;
+
+    public RememberedApps(RegistryKey registry,string registryPath) {
+      this.registry=registry;
+      this.registryPath=registryPath;
+    }
+
+    static string Fingerprint(string path) {
+      using(var file=File.OpenRead(path))
+      using(var sha=SHA256.Create())
+        return Convert.ToBase64String(sha.ComputeHash(file));
+    }
+
+    public void Add(string path) {
+      string hash=Fingerprint(path);
+      using(var key=registry.CreateSubKey(registryPath))
+        key.SetValue(path,hash,RegistryValueKind.String);
+    }
+
+    public string[] Paths() {
+      using(var key=registry.OpenSubKey(registryPath))
+        return key==null ? new string[0] : key.GetValueNames().OrderBy(path=>path,StringComparer.OrdinalIgnoreCase).ToArray();
+    }
+
+    public void Remove(string path) {
+      using(var key=registry.OpenSubKey(registryPath,true)) {
+        if(key!=null)key.DeleteValue(path,false);
+      }
+    }
+
+    public bool Matches(string path) {
+      try {
+        using(var key=registry.OpenSubKey(registryPath)) {
+          string approved=key==null ? null : key.GetValue(path,null,RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
+          return approved!=null && string.Equals(approved,Fingerprint(path),StringComparison.Ordinal);
+        }
+      } catch(Exception error) {
+        if(!IsStorageError(error))throw;
+        return false;
+      }
+    }
+
+    public static bool IsStorageError(Exception error) {
+      return error is IOException || error is UnauthorizedAccessException || error is System.Security.SecurityException ||
+        error is ArgumentException || error is NotSupportedException;
+    }
+  }
+
   internal sealed class Target {
     public IntPtr Handle;
     public int Pid;
@@ -418,6 +479,7 @@ namespace ElevatedInputBroker {
     readonly string userSid,pipeName,token,root,statePath,credentialFile,credentialMapFile;
     readonly int sessionId,lifetime,observationSeconds;
     readonly Dictionary<int,Target> selectedApps=new Dictionary<int,Target>();
+    readonly RememberedApps rememberedApps;
     readonly DateTime? expires;
     readonly Label statusLabel=new Label();
     readonly ListBox recent=new ListBox();
@@ -430,8 +492,10 @@ namespace ElevatedInputBroker {
     bool paused;
     Observation observation;
     TestWindow test;
-    public BrokerForm() {
+    public BrokerForm(Icon appIcon) {
       userSid=WindowsIdentity.GetCurrent().User.Value;
+      // The machine registry keeps approval writes behind administrator access.
+      rememberedApps=new RememberedApps(Registry.LocalMachine,@"SOFTWARE\ElevatedInputBroker\ApprovedExecutables\"+userSid);
       sessionId=Process.GetCurrentProcess().SessionId;
       pipeName="ElevatedInputBroker-"+sessionId+"-"+Guid.NewGuid().ToString("N"); token=Protocol.RandomToken();
       root=System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"ElevatedInputBroker");
@@ -449,10 +513,10 @@ namespace ElevatedInputBroker {
       security.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(userSid),FileSystemRights.FullControl,InheritanceFlags.ContainerInherit|InheritanceFlags.ObjectInherit,PropagationFlags.None,AccessControlType.Allow));
       security.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid,null),FileSystemRights.FullControl,InheritanceFlags.ContainerInherit|InheritanceFlags.ObjectInherit,PropagationFlags.None,AccessControlType.Allow));
       Directory.SetAccessControl(root,security);
-      Text="Elevated Input Broker"; ClientSize=new Size(620,315); StartPosition=FormStartPosition.Manual;
+      Text="Elevated Input Broker"; Icon=appIcon; ClientSize=new Size(620,315); StartPosition=FormStartPosition.Manual;
       Location=new Point(Screen.PrimaryScreen.WorkingArea.Left+24,Screen.PrimaryScreen.WorkingArea.Bottom-ClientSize.Height-70);
       statusLabel.SetBounds(15,15,585,42);
-      var scope=new Label {Left=15,Top=60,Width=585,Height=35,Text="Choose a running app to allow input for this session.  Stop: Ctrl+Alt+Pause"};
+      var scope=new Label {Left=15,Top=60,Width=585,Height=35,Text="Choose an app.  Stop: Ctrl+Alt+Pause"};
       pauseButton.SetBounds(15,100,175,36); pauseButton.Text="Pause input";
       pauseButton.Click+=(s,e)=>{paused=!paused;observation=null;pauseButton.Text=paused?"Resume input":"Pause input";UpdateStatus();};
       var testButton=new Button {Left=205,Top=100,Width=175,Height=36,Text="Open test window"};
@@ -460,10 +524,12 @@ namespace ElevatedInputBroker {
       var exitButton=new Button {Left=395,Top=100,Width=175,Height=36,Text="Exit broker"}; exitButton.Click+=(s,e)=>Close();
       var addAppButton=new Button {Left=15,Top=145,Width=175,Height=36,Text="Add an app"};
       addAppButton.Click+=(s,e)=>SelectApp();
-      var clearAppsButton=new Button {Left=205,Top=145,Width=175,Height=36,Text="Remove added apps"};
-      clearAppsButton.Click+=(s,e)=>{selectedApps.Clear();observation=null;Log("Removed all manually added apps.");};
+      var clearAppsButton=new Button {Left=205,Top=145,Width=175,Height=36,Text="Clear session"};
+      clearAppsButton.Click+=(s,e)=>{selectedApps.Clear();observation=null;Log("Cleared session app approvals.");};
+      var rememberedButton=new Button {Left=395,Top=145,Width=175,Height=36,Text="Saved apps"};
+      rememberedButton.Click+=(s,e)=>ManageRememberedApps();
       recent.SetBounds(15,195,585,103);
-      Controls.AddRange(new Control[]{statusLabel,scope,pauseButton,testButton,exitButton,addAppButton,clearAppsButton,recent});
+      Controls.AddRange(new Control[]{statusLabel,scope,pauseButton,testButton,exitButton,addAppButton,clearAppsButton,rememberedButton,recent});
       timer.Interval=1000; timer.Tick+=(s,e)=>{if(Protocol.SessionExpired(expires,DateTime.UtcNow))Close();else UpdateStatus();};
       Shown+=(s,e)=> {
         if(!Native.RegisterHotKey(Handle,1,0x4003,0x13)) Log("Emergency hotkey unavailable; use Pause/Exit buttons.");
@@ -488,11 +554,11 @@ namespace ElevatedInputBroker {
       string json=Protocol.Json().Serialize(new {version=1,appVersion=Protocol.AppVersion,brokerPid=Process.GetCurrentProcess().Id,sessionId=sessionId,elevated=true,pipeName=pipeName,token=token,neverExpires=!expires.HasValue,expiresAt=ExpirationText()});
       File.WriteAllText(statePath,json,new UTF8Encoding(false));
     }
-    void OpenTest() { if(test==null || test.IsDisposed){test=new TestWindow();test.Show();} else {test.Show();test.Activate();} }
+    void OpenTest() { if(test==null || test.IsDisposed){test=new TestWindow {Icon=this.Icon};test.Show();} else {test.Show();test.Activate();} }
     void SelectApp() {
       Native.RequireDesktop();
       observation=null;
-      using(var dialog=new Form {Text="Select an app to control",Size=new Size(810,400),StartPosition=FormStartPosition.CenterParent})
+      using(var dialog=new Form {Text="Select an app to control",Icon=this.Icon,ClientSize=new Size(790,410),StartPosition=FormStartPosition.CenterParent})
       using(var windows=new ListView {View=View.Details,FullRowSelect=true,MultiSelect=false,Left=12,Top=14,Width=765,Height=275}) {
         windows.Columns.Add("Window",245);
         windows.Columns.Add("Executable",508);
@@ -507,19 +573,68 @@ namespace ElevatedInputBroker {
           } catch(BrokerError) {}
           return true;
         },IntPtr.Zero);
-        var add=new Button {Text="Allow selected app",Left=12,Top=305,Width=170,DialogResult=DialogResult.OK,Enabled=false};
-        var cancel=new Button {Text="Cancel",Left=200,Top=305,Width=100,DialogResult=DialogResult.Cancel};
+        var remember=new CheckBox {Text="Remember this executable",Left=12,Top=294,Width=765,Height=32};
+        var updateHint=new Label {Text="Approve again after an executable update.",Left=40,Top=327,Width=737,Height=26};
+        var add=new Button {Text="Allow app",Left=12,Top=365,Width=170,Height=32,DialogResult=DialogResult.OK,Enabled=false};
+        var cancel=new Button {Text="Cancel",Left=200,Top=365,Width=100,Height=32,DialogResult=DialogResult.Cancel};
         windows.SelectedIndexChanged+=(s,e)=>{add.Enabled=windows.SelectedItems.Count==1;};
         dialog.AcceptButton=add;dialog.CancelButton=cancel;
-        dialog.Controls.AddRange(new Control[]{windows,add,cancel});
+        dialog.Controls.AddRange(new Control[]{windows,remember,updateHint,add,cancel});
         if(dialog.ShowDialog(this)!=DialogResult.OK || windows.SelectedItems.Count!=1)return;
         var selected=(Target)windows.SelectedItems[0].Tag;
         try {
-          Target current=ReadTarget(selected.Handle,false);
+          Target current=ReadTarget(selected.Handle,false,remember.Checked);
           if(!SameProcess(selected,current))throw new BrokerError("STALE_TARGET","The app changed before it was selected.");
-          selectedApps[current.Pid]=current;
-          Log("Added "+System.IO.Path.GetFileName(current.Path)+" for this session.");
-        } catch(BrokerError error) {MessageBox.Show(this,error.Message,"App could not be added");}
+          if(remember.Checked) {
+            rememberedApps.Add(current.Path);
+            ClearSessionApprovals(current.Path);
+            Log("Remembered "+System.IO.Path.GetFileName(current.Path)+" for future launches.");
+          } else {
+            selectedApps[current.Pid]=current;
+            Log("Added "+System.IO.Path.GetFileName(current.Path)+" for this session.");
+          }
+        } catch(BrokerError error) {
+          MessageBox.Show(this,error.Message,"App could not be added");
+        } catch(Exception error) {
+          if(!RememberedApps.IsStorageError(error))throw;
+          MessageBox.Show(this,error.Message,"Executable approval could not be saved");
+        }
+      }
+    }
+    void ClearSessionApprovals(string path) {
+      var matching=selectedApps.Values.Where(app=>string.Equals(app.Path,path,StringComparison.OrdinalIgnoreCase));
+      foreach(int pid in matching.Select(app=>app.Pid).ToArray())selectedApps.Remove(pid);
+      observation=null;
+    }
+    void ManageRememberedApps() {
+      using(var dialog=new Form {Text="Remembered executables",Icon=this.Icon,ClientSize=new Size(790,310),StartPosition=FormStartPosition.CenterParent})
+      using(var paths=new ListBox {Left=12,Top=14,Width=765,Height=223,HorizontalScrollbar=true}) {
+        try {
+          paths.Items.AddRange(rememberedApps.Paths());
+        } catch(Exception error) {
+          if(!RememberedApps.IsStorageError(error))throw;
+          MessageBox.Show(this,error.Message,"Executable approvals could not be read");
+          return;
+        }
+        var remove=new Button {Text="Revoke",Left=12,Top=255,Width=190,Height=32,Enabled=false};
+        var close=new Button {Text="Close",Left=220,Top=255,Width=100,Height=32,DialogResult=DialogResult.Cancel};
+        paths.SelectedIndexChanged+=(s,e)=>{remove.Enabled=paths.SelectedItem!=null;};
+        remove.Click+=(s,e)=>{
+          var path=paths.SelectedItem as string;
+          if(path==null)return;
+          try {
+            rememberedApps.Remove(path);
+            ClearSessionApprovals(path);
+            paths.Items.Remove(path);
+            Log("Revoked approval for "+System.IO.Path.GetFileName(path)+".");
+          } catch(Exception error) {
+            if(!RememberedApps.IsStorageError(error))throw;
+            MessageBox.Show(dialog,error.Message,"Executable approval could not be revoked");
+          }
+        };
+        dialog.CancelButton=close;
+        dialog.Controls.AddRange(new Control[]{paths,remove,close});
+        dialog.ShowDialog(this);
       }
     }
     static bool SameProcess(Target left,Target right) {
@@ -884,13 +999,14 @@ namespace ElevatedInputBroker {
         throw new BrokerError("INVALID_TARGET","Invalid window handle.");
       return new IntPtr(value);
     }
-    Target ReadTarget(IntPtr hwnd,bool requireAllowed=true) {
+    Target ReadTarget(IntPtr hwnd,bool requireAllowed=true,bool requireSameUser=false) {
       if(!Native.IsWindow(hwnd) || Native.GetAncestor(hwnd,2)!=hwnd)throw new BrokerError("INVALID_TARGET","Select a current top-level window returned by windows.");
       uint pid;Native.GetWindowThreadProcessId(hwnd,out pid);
       uint targetSession;
       if(!Native.ProcessIdToSessionId(pid,out targetSession) || targetSession!=(uint)sessionId)
         throw new BrokerError("TARGET_DENIED","The target must be in this Windows session.");
-      string path,created;
+      var target=new Target {Handle=hwnd,Pid=(int)pid};
+      bool brokerProcess=pid==Process.GetCurrentProcess().Id;
       IntPtr process=Native.OpenProcess(0x1000,false,(int)pid);
       if(process==IntPtr.Zero)throw new BrokerError("TARGET_UNREADABLE","Cannot read target identity.");
       try {
@@ -898,17 +1014,23 @@ namespace ElevatedInputBroker {
         long birth,exit,kernel,user;
         if(!Native.QueryFullProcessImageName(process,0,buffer,ref length) || !Native.GetProcessTimes(process,out birth,out exit,out kernel,out user))
           throw new BrokerError("TARGET_UNREADABLE","Cannot verify the executable and process creation time.");
-        path=System.IO.Path.GetFullPath(buffer.ToString());created=birth.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        target.Path=System.IO.Path.GetFullPath(buffer.ToString());
+        target.Created=birth.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        if(requireSameUser && !Native.ProcessBelongsToUser(process,userSid))
+          throw new BrokerError("TARGET_DENIED","Only an executable running under your Windows account can be remembered.");
+        if(requireAllowed) {
+          bool ownTest=brokerProcess && test!=null && !test.IsDisposed && test.Handle==hwnd;
+          Target selected;
+          bool picked=selectedApps.TryGetValue(target.Pid,out selected) && SameProcess(selected,target);
+          if(!ownTest && !picked && (brokerProcess || !rememberedApps.Matches(target.Path) || !Native.ProcessBelongsToUser(process,userSid)))
+            throw new BrokerError("TARGET_DENIED","Allow the app in the broker first. An executable update requires a new approval.");
+        }
       } finally {Native.CloseHandle(process);}
       var title=new StringBuilder(512);Native.GetWindowText(hwnd,title,512);
       Native.Rect rect;var origin=new Native.Point(0,0);
       if(!Native.GetClientRect(hwnd,out rect) || !Native.ClientToScreen(hwnd,ref origin))throw new BrokerError("TARGET_UNREADABLE","Cannot read target geometry.");
-      var target=new Target {Handle=hwnd,Pid=(int)pid,Path=path,Created=created,Title=title.ToString(),Bounds=new Rectangle(origin.X,origin.Y,rect.Right-rect.Left,rect.Bottom-rect.Top)};
-      bool ownTest=test!=null && !test.IsDisposed && test.Handle==hwnd && pid==Process.GetCurrentProcess().Id;
-      Target selected;
-      bool picked=selectedApps.TryGetValue(target.Pid,out selected) && SameProcess(selected,target);
-      if(requireAllowed && !ownTest && !picked)
-        throw new BrokerError("TARGET_DENIED","Select the app in the broker first.");
+      target.Title=title.ToString();
+      target.Bounds=new Rectangle(origin.X,origin.Y,rect.Right-rect.Left,rect.Bottom-rect.Top);
       return target;
     }
   }
@@ -922,7 +1044,14 @@ namespace ElevatedInputBroker {
         bool created;
         using(var mutex=new Mutex(true,name,out created)) {
           if(!created)throw new Exception("A broker is already running in this session.");
-          try {Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);Application.Run(new BrokerForm());}
+          try {
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            using(Stream iconResource=typeof(Program).Assembly.GetManifestResourceStream("ElevatedInputBroker.AppIcon"))
+            using(var appIcon=new Icon(iconResource))
+            using(var form=new BrokerForm(appIcon))
+              Application.Run(form);
+          }
           finally {mutex.ReleaseMutex();}
         }
       } catch(Exception e) {MessageBox.Show(e.Message,"Elevated Input Broker",MessageBoxButtons.OK,MessageBoxIcon.Error);}
