@@ -1,0 +1,24 @@
+Invoke-Broker.ps1
+  s_c7ba68398c0d78::t_6e61e72f0568dc 4
+src/Broker.cs
+  s_c7ba68398c0d78::t_e36f34936eddf7 21-22
+  s_c7ba68398c0d78::t_42948fc7ff70d0 313,339,821,826,895-905
+README.md
+  s_c7ba68398c0d78::t_6e61e72f0568dc 52-53
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "6d9e3791cca36879b1c2085f47e3421731e4a64e",
+  "prompts": {},
+  "sessions": {
+    "s_c7ba68398c0d78": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2536b-b7c3-71c1-9ac0-192c87907542",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "sim0629 <1014342+sim0629@users.noreply.github.com>"
+    }
+  }
+}
