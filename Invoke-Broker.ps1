@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
   [Parameter(Mandatory=$true)]
-  [ValidateSet('status','windows','focus','observe','click','move','scroll','drag','type_text','type_saved_key','type_saved_digits','type_saved_digits_paced','key','key_sequence','pause','shutdown','open_test_window','test_state')]
+  [ValidateSet('status','windows','focus','maximize','restore','observe','click','move','scroll','drag','type_text','type_saved_key','type_saved_digits','type_saved_digits_paced','key','key_sequence','pause','shutdown','open_test_window','test_state')]
   [string]$Command,
   [string]$Hwnd,
   [string]$Observation,

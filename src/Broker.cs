@@ -18,8 +18,8 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
 
-[assembly: System.Reflection.AssemblyVersion("1.5.6.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.5.6.0")]
+[assembly: System.Reflection.AssemblyVersion("1.5.7.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.5.7.0")]
 
 namespace ElevatedInputBroker {
   internal sealed class BrokerError : Exception {
@@ -310,6 +310,7 @@ namespace ElevatedInputBroker {
   }
 
   internal static class Native {
+    internal const int ShowMaximized=3, ShowRestored=9;
     [StructLayout(LayoutKind.Sequential)] internal struct Rect { public int Left,Top,Right,Bottom; }
     [StructLayout(LayoutKind.Sequential)] internal struct Point { public int X,Y; public Point(int x,int y){X=x;Y=y;} }
     [StructLayout(LayoutKind.Sequential)] internal struct MouseInput { public int dx,dy; public uint mouseData,flags,time; public UIntPtr extra; }
@@ -335,6 +336,7 @@ namespace ElevatedInputBroker {
     [DllImport("user32.dll")] internal static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] internal static extern bool SetForegroundWindow(IntPtr hwnd);
     [DllImport("user32.dll")] internal static extern bool ShowWindow(IntPtr hwnd,int command);
+    [DllImport("user32.dll")] internal static extern bool ShowWindowAsync(IntPtr hwnd,int command);
     [DllImport("user32.dll")] internal static extern IntPtr WindowFromPoint(Point point);
     [DllImport("user32.dll")] internal static extern bool GetGUIThreadInfo(uint thread,out GuiThreadInfo info);
     [DllImport("user32.dll")] internal static extern short GetAsyncKeyState(int key);
@@ -816,11 +818,12 @@ namespace ElevatedInputBroker {
       Target target=ReadTarget(ParseHandle(Protocol.String(request,"hwnd")));
       if(command=="focus") {
         observation=null;
-        if(Native.IsIconic(target.Handle))Native.ShowWindow(target.Handle,9);
+        if(Native.IsIconic(target.Handle))Native.ShowWindow(target.Handle,Native.ShowRestored);
         Native.SetForegroundWindow(target.Handle);
         if(Native.GetForegroundWindow()!=target.Handle)throw new BrokerError("FOREGROUND_DENIED","Click the target window manually, then observe again.");
         return ReadTarget(target.Handle).Describe();
       }
+      if(command=="maximize" || command=="restore")return ChangeWindowState(target,command);
       if(command=="observe")return Observe(target);
       bool pointer=command=="click" || command=="move" || command=="scroll" || command=="drag";
       bool pacedDigits=command=="type_saved_digits_paced";
@@ -888,6 +891,17 @@ namespace ElevatedInputBroker {
       }
       Log(command+" submitted to PID "+target.Pid+"; verify the result.");
       return new {submitted=true,target=target.Describe(),verificationRequired=true};
+    }
+    object ChangeWindowState(Target target,string command) {
+      if(paused)throw new BrokerError("PAUSED","Resume input with the broker's own button.");
+      if(!Native.IsWindowVisible(target.Handle))throw new BrokerError("TARGET_NOT_VISIBLE","Select a visible window returned by windows.");
+      RequireForeground(target);
+      Native.RequireReleasedInputs();
+      observation=null;
+      int state=command=="maximize"?Native.ShowMaximized:Native.ShowRestored;
+      if(!Native.ShowWindowAsync(target.Handle,state))throw new BrokerError("WINDOW_STATE_DENIED","Windows did not accept the window state request.");
+      Log(command+" submitted to PID "+target.Pid+"; verify the result.");
+      return new {submitted=true,verificationRequired=true};
     }
     object SendCredential(string command,Dictionary<string,object> request,Observation previous,Target target,bool savedKey,bool pacedDigits) {
       if(!string.Equals(previous.Target.Title,target.Title,StringComparison.Ordinal))

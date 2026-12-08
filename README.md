@@ -49,6 +49,8 @@ Pass `-IntervalMs 100` to send the chords about 100 ms apart. The default is 80 
 
 Positive scroll steps move up or right. Use `focus` with `-Hwnd` to request foreground activation. If Windows denies it, select the window directly.
 
+If `observe` returns `TARGET_NOT_VISIBLE` because an approved window extends beyond the screen, bring the window to the foreground and run `maximize -Hwnd` with the same handle. Use `restore -Hwnd` to return the foreground window to its previous size and position. Both commands work without an observation and invalidate any previous observation. They submit a Windows window-state request asynchronously. Take a fresh `observe` after the window finishes resizing before sending input.
+
 ### Saved keys
 
 Copy `broker-settings.json` to the Git-ignored `broker-settings.local.json` and add `credentialMapFile` and `credentialFile`. Set `credentialMapFile` to a local JSON file and `credentialFile` to the local `.env` file holding Windows user DPAPI ciphertext. Relative paths resolve from `bin`. Build and restart the broker to apply startup settings. The broker reads the current mapping on each request.
